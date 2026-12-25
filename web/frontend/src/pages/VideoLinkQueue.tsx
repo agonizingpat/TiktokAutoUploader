@@ -24,7 +24,7 @@ const actionLabels: Record<ActionType, string> = {
   save_like_copy: "Save + like + copy link",
 };
 function actionLabel(value: string): string {
-  return actionLabels[value as ActionType] ?? value.replaceAll("_", " ");
+  return actionLabels[value as ActionType] ?? value.replace(/_/g, " ");
 }
 const Tasks = {
   list: () => api.get<Task[]>("/video-link-tasks").then(r => r.data),
