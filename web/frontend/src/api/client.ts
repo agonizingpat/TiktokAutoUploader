@@ -53,6 +53,7 @@ export interface UploadResult {
   ok: boolean;
   message: string;
   video_id: string | null;
+  uncertain?: boolean;
 }
 
 export interface ProxyTestResult {
@@ -62,16 +63,81 @@ export interface ProxyTestResult {
   error: string | null;
 }
 
+export interface ZipImportCandidate {
+  source_file: string;
+  source_index: number;
+  account_hint: string | null;
+  has_sessionid: boolean;
+  tiktok_cookie_count: number;
+  session_expired?: boolean;
+  status: string;
+  warnings?: string[];
+}
+
+export interface ZipImportPreview {
+  report: {
+    json_files_found: number;
+    cookie_records_found: number;
+    tiktok_cookie_records: number;
+    non_tiktok_cookie_records: number;
+    invalid_cookie_records: number;
+    duplicate_cookie_records: number;
+    duplicate_sessions: number;
+    independent_session_candidates: number;
+    candidates: ZipImportCandidate[];
+    files_ignored: string[];
+    errors: string[];
+  };
+  proposed_names: string[];
+  existing_account_count: number;
+  max_archive_bytes: number;
+}
+
+export interface ZipImportResultItem {
+  source_file: string;
+  source_index: number;
+  username: string;
+  status: string;
+  account_id: number | null;
+  error: string | null;
+  verification: string;
+  file_preserved?: boolean;
+}
+
+export interface ZipImportResult {
+  results: ZipImportResultItem[];
+  imported_count: number;
+  failed_count: number;
+  verification: string;
+  report: ZipImportPreview["report"];
+}
+
 export const Accounts = {
   list: () => api.get<Account[]>("/accounts").then(r => r.data),
   create: (username: string, display_name?: string) =>
     api.post<Account>("/accounts", { username, display_name }).then(r => r.data),
   remove: (id: number) => api.delete(`/accounts/${id}`),
   importFromDisk: () => api.post<Account[]>("/accounts/import-from-disk").then(r => r.data),
+  importJson: (payload: unknown, accountName?: string) => api.post<Account>("/accounts/import-json", payload, { params: accountName ? { account_name: accountName } : undefined }).then(r => r.data),
   update: (id: number, patch: { display_name?: string; proxy?: string }) =>
     api.patch<Account>(`/accounts/${id}`, patch).then(r => r.data),
   check: (id: number) =>
     api.post<{ valid: boolean }>(`/accounts/${id}/check`).then(r => r.data),
+  browserProfiles: () => api.get<{ profiles: Array<{ username: string; session_id: string; status: string; error: string | null }> }>("/accounts/browser-profiles").then(r => r.data),
+  createBrowserProfile: (username: string, display_name?: string) =>
+    api.post<Account>("/accounts/browser-profile/create", { username, display_name }).then(r => r.data),
+  openBrowserProfile: (id: number) => api.post<{ username: string; session_id: string; status: string; vnc_url: string }>(`/accounts/${id}/browser-profile/open`).then(r => r.data),
+  closeBrowserProfile: (id: number) => api.delete(`/accounts/${id}/browser-profile`).then(r => r.data),
+  importZipPreview: (file: File) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return api.post<ZipImportPreview>("/accounts/import-zip/preview", fd, { headers: { "Content-Type": "multipart/form-data" } }).then(r => r.data);
+  },
+  importZipCommit: (file: File) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return api.post<ZipImportResult>("/accounts/import-zip/commit", fd, { headers: { "Content-Type": "multipart/form-data" } }).then(r => r.data);
+  },
 };
 
 /** A proxy provider the login page suggests (autotok/proxy_providers.py). */
@@ -137,4 +203,56 @@ export const Login = {
   get: (id: string) => api.get(`/login/browser/${id}`).then(r => r.data),
   cancel: (id: string) => api.delete(`/login/browser/${id}`),
   eventStreamUrl: (id: string) => `/api/login/browser/${id}/events`,
+};
+
+export interface FYPConfig {
+  id: number;
+  name: string;
+  duration_seconds: number;
+  max_videos: number;
+  load_timeout_seconds: number;
+  recovery_attempts: number;
+  scroll_interval_ms: number;
+  target_url: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FYPSession {
+  id: string;
+  account_id: number;
+  username: string | null;
+  account_display_name: string | null;
+  config_id: number | null;
+  status: string;
+  target_url: string;
+  started_at: string | null;
+  ended_at: string | null;
+  videos_encountered: number;
+  scrolls: number;
+  last_activity_at: string | null;
+  last_error: string | null;
+  vpn_worker_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FYPOverview {
+  configs: FYPConfig[];
+  sessions: FYPSession[];
+  accounts: Array<{ id: number; username: string; display_name: string | null; has_valid_session: boolean }>;
+  summary: Record<string, number>;
+  execution: { backend: string; browser_owner: string; worker: string };
+}
+
+export const Fyp = {
+  overview: () => api.get<FYPOverview>("/fyp/overview").then(r => r.data),
+  configs: () => api.get<{ configs: FYPConfig[] }>("/fyp/config").then(r => r.data.configs),
+  createConfig: (payload: Partial<FYPConfig> & { name: string }) =>
+    api.post<FYPConfig>("/fyp/config", payload).then(r => r.data),
+  sessions: () => api.get<{ sessions: FYPSession[] }>("/fyp/sessions").then(r => r.data.sessions),
+  createSession: (payload: { account_id: number; config_id?: number; target_url?: string; idempotency_key?: string }) =>
+    api.post<{ session: FYPSession; execution_started: boolean }>("/fyp/sessions", payload).then(r => r.data),
+  action: (sessionId: string, action: "pause" | "resume" | "stop") =>
+    api.post<{ session: FYPSession; action: string; accepted: boolean }>(`/fyp/sessions/${sessionId}/${action}`).then(r => r.data),
 };

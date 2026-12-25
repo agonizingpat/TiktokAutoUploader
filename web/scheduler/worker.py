@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import json
 import logging
+import secrets
 import threading
 import time
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import Optional
 
 from sqlalchemy import and_, update
@@ -24,6 +26,8 @@ from sqlmodel import Session, select
 import api.db as _api_db
 from api.db import now_utc
 from api.models import Account, ScheduledUpload
+from api.models_video_link_tasks import VideoLinkTask
+from api.services.fyp import browser as fyp_browser
 from api.services import tiktok_adapter, youtube
 from api.services import videos as library
 from api.services.tiktok_adapter import UploadOutcome
@@ -31,9 +35,11 @@ from api.services.tiktok_adapter import UploadOutcome
 log = logging.getLogger("scheduler.worker")
 
 STALE_RUNNING_AFTER = timedelta(minutes=5)
+STALE_VIDEO_LINK_AFTER = timedelta(minutes=10)  # includes profile startup + bounded browser command
 MAX_ATTEMPTS = 3
 RETRY_DELAY = timedelta(minutes=2)
 HEARTBEAT_INTERVAL = 30.0  # seconds
+_prefer_video_link_task = True  # fair alternation between the two scheduler queues
 
 
 def reclaim_stale(session: Session) -> int:
@@ -186,14 +192,197 @@ def finalize(schedule_id: int, outcome: UploadOutcome) -> None:
         s.commit()
 
 
+def reclaim_stale_video_link_tasks(session: Session) -> int:
+    """Fail abandoned tasks visibly; retries are safe because Favorites is checked first."""
+    cutoff = now_utc() - STALE_VIDEO_LINK_AFTER
+    rows = session.exec(
+        select(VideoLinkTask).where(
+            VideoLinkTask.status == "running",
+            VideoLinkTask.started_at < cutoff,
+        )
+    ).all()
+    for row in rows:
+        row.status = "failed"
+        row.result_text = (
+            "The worker stopped during this task. The save or copy may have completed; "
+            "retry is safe because AutoTok checks whether the video is already in Favorites."
+        )
+        row.completed_at = now_utc()
+        row.updated_at = now_utc()
+        session.add(row)
+    if rows:
+        session.commit()
+    return len(rows)
+
+
+def claim_next_video_link_task(session: Session) -> Optional[VideoLinkTask]:
+    """Atomically claim the oldest due save-and-copy task."""
+    now = now_utc()
+    row = session.exec(
+        select(VideoLinkTask)
+        .where(VideoLinkTask.status == "scheduled")
+        .where(VideoLinkTask.scheduled_for <= now)
+        .order_by(VideoLinkTask.scheduled_for)
+        .limit(1)
+    ).first()
+    if not row:
+        return None
+    result = session.exec(
+        update(VideoLinkTask)
+        .where(VideoLinkTask.id == row.id)
+        .where(VideoLinkTask.status == "scheduled")
+        .values(status="running", attempts=VideoLinkTask.attempts + 1,
+                started_at=now, updated_at=now)
+    )
+    session.commit()
+    if result.rowcount != 1:
+        return None
+    session.expire_all()
+    return session.get(VideoLinkTask, row.id)
+
+
+def run_video_link_task(row: VideoLinkTask) -> tuple[bool, str, Optional[str]]:
+    """Open the assigned persistent account browser and run verified UI steps."""
+    with Session(_api_db.engine) as session:
+        account = session.get(Account, row.account_id)
+        if not account:
+            return False, "Assigned account no longer exists", None
+        if not account.has_valid_session:
+            return False, "Account has no verified TikTok login session; log in and retry", None
+        account_id = account.id
+        username = account.username
+        browser_account = SimpleNamespace(
+            id=account.id, username=account.username,
+            vpn_config_id=account.vpn_config_id,
+        )
+        account.last_used_at = now_utc()
+        session.add(account)
+        session.commit()
+
+    try:
+        # Reuse an already-open profile or start the persistent account browser.
+        # Keep the API's signed callback marker aligned with the browser owner's
+        # session id; otherwise cookie sync callbacks are rejected as stale.
+        profile = fyp_browser.profile_status(browser_account)
+        if profile and profile.get("status") in {"active", "starting"}:
+            sid = profile.get("session_id")
+            if sid:
+                with Session(_api_db.engine) as session:
+                    acct = session.get(Account, account_id)
+                    if acct and acct.browser_session_id != sid:
+                        acct.browser_session_id = sid
+                        session.add(acct)
+                        session.commit()
+        else:
+            if profile and profile.get("status") == "stopping":
+                return False, "Account browser is still closing; retry in a moment", None
+            sid = secrets.token_hex(16)
+            with Session(_api_db.engine) as session:
+                acct = session.get(Account, account_id)
+                if not acct:
+                    return False, "Assigned account no longer exists", None
+                acct.browser_session_id = sid
+                session.add(acct)
+                session.commit()
+            result = fyp_browser.ensure_profile_open(browser_account, session_id=sid)
+            result_sid = result.get("session_id") if isinstance(result, dict) else None
+            if result_sid and result_sid != sid:
+                with Session(_api_db.engine) as session:
+                    acct = session.get(Account, account_id)
+                    if acct:
+                        acct.browser_session_id = result_sid
+                        session.add(acct)
+                        session.commit()
+        deadline = time.monotonic() + 50
+        profile = None
+        while time.monotonic() < deadline:
+            profile = fyp_browser.profile_status(browser_account)
+            if profile and profile.get("status") == "active":
+                break
+            if profile and profile.get("status") in {"failed", "closed"}:
+                return False, profile.get("error") or "Account browser failed to start", None
+            time.sleep(1)
+        if not profile or profile.get("status") != "active":
+            return False, "Timed out waiting for the account browser to become ready", None
+        browser_action = row.action_type if row.action_type in {"save_and_copy", "like_and_copy", "save_like_copy"} else "save_and_copy"
+        result = fyp_browser.command(
+            browser_account, browser_action, {"video_url": row.video_url}, timeout=210
+        )
+        if not isinstance(result, dict) or not result.get("ok"):
+            detail = result.get("error") if isinstance(result, dict) else None
+            return False, str(detail or "TikTok did not confirm the requested action and copied link"), None
+        copied_url = result.get("copied_url")
+        verified_id = str(result.get("verified_video_id") or "")
+        if not isinstance(copied_url, str) or not verified_id.isdigit():
+            return False, "Browser returned an incomplete or unverified Share link result", None
+        from urllib.parse import urlparse
+        parsed_copy = urlparse(copied_url)
+        allowed_hosts = {"www.tiktok.com", "tiktok.com", "m.tiktok.com", "vm.tiktok.com", "vt.tiktok.com"}
+        if (parsed_copy.scheme != "https" or (parsed_copy.hostname or "").lower() not in allowed_hosts
+                or parsed_copy.username or parsed_copy.password or parsed_copy.port not in (None, 443)):
+            return False, "Browser returned a non-TikTok or insecure Share link", None
+        # Independently enforce the browser owner's verification against both
+        # canonical input and canonical copied URLs when those IDs are present.
+        import re
+        input_match = re.search(r"/video/(\d+)(?:[/?#]|$)", row.video_url)
+        copied_match = re.search(r"/video/(\d+)(?:[/?#]|$)", copied_url)
+        if ((input_match and input_match.group(1) != verified_id)
+                or (copied_match and copied_match.group(1) != verified_id)):
+            return False, "Browser verification ID does not match the scheduled video", None
+        parts = []
+        save_result = str(result.get("save_result") or "")
+        like_result = str(result.get("like_result") or "")
+        if browser_action in {"save_and_copy", "save_like_copy"}:
+            parts.append("Saved to Favorites" if save_result == "saved" else "Favorites already saved" if save_result == "already_saved" else "Favorites skipped")
+        if browser_action in {"like_and_copy", "save_like_copy"}:
+            parts.append("Liked" if like_result == "liked" else "Already liked" if like_result == "already_liked" else "Like skipped")
+        parts.append(f"Share > Copy link verified ({verified_id})")
+        return True, "; ".join(parts), copied_url
+    except Exception as exc:
+        log.exception("video link task %s failed", row.id)
+        return False, f"TikTok video-link task failed: {exc}", None
+
+
+def finalize_video_link_task(task_id: int, outcome: tuple[bool, str, Optional[str]]) -> None:
+    ok, message, copied_url = outcome
+    with Session(_api_db.engine) as session:
+        task = session.get(VideoLinkTask, task_id)
+        if not task:
+            return
+        task.status = "succeeded" if ok else "failed"
+        task.result_text = message[:1000]
+        task.copied_url = copied_url
+        task.completed_at = now_utc()
+        task.updated_at = now_utc()
+        session.add(task)
+        session.commit()
+
+
 def tick() -> bool:
-    """One poll cycle. Returns True if a job was processed, False if idle.
-    Visible in tests so they can drive the worker deterministically."""
+    """Process one due task, alternating fairly between uploads and link jobs."""
+    global _prefer_video_link_task
     with Session(_api_db.engine) as s:
         reclaim_stale(s)
-        claimed = claim_next_due(s)
+        reclaim_stale_video_link_tasks(s)
+        link_task = None
+        claimed = None
+        if _prefer_video_link_task:
+            link_task = claim_next_video_link_task(s)
+            if not link_task:
+                claimed = claim_next_due(s)
+        else:
+            claimed = claim_next_due(s)
+            if not claimed:
+                link_task = claim_next_video_link_task(s)
+    if link_task:
+        _prefer_video_link_task = False
+        outcome = run_video_link_task(link_task)
+        finalize_video_link_task(link_task.id, outcome)
+        log.info("video link task %s: %s", link_task.id, "succeeded" if outcome[0] else outcome[1])
+        return True
     if not claimed:
         return False
+    _prefer_video_link_task = True
 
     hb = Heartbeat(claimed.id)
     hb.start()

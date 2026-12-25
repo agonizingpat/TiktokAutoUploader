@@ -6,6 +6,8 @@ FROM base
 
 WORKDIR /app
 
+COPY autotok /app/autotok
+
 COPY web/api /app/api
 
 EXPOSE 8000

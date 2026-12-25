@@ -44,7 +44,7 @@ from api.schemas import (
     LoginBrowserStartResponse,
     LoginSessionRead,
 )
-from api.services import account_store, novnc_client
+from api.services import account_store, novnc_client, vpn_manager_client
 from autotok import settings
 
 router = APIRouter(prefix="/api/login/browser", tags=["login"])
@@ -86,6 +86,12 @@ def callback_token(session_id: str) -> str:
     return hmac.new(_callback_secret(), session_id.encode(), hashlib.sha256).hexdigest()
 
 
+def profile_callback_token(username: str, session_id: str) -> str:
+    """HMAC authorizing cookie sync from one persistent account browser."""
+    message = f"browser-profile:{username}:{session_id}".encode()
+    return hmac.new(_callback_secret(), message, hashlib.sha256).hexdigest()
+
+
 def _callback_url() -> str:
     """URL the noVNC control server posts back to. Inside the compose network
     it's http://api:8000/api/login/browser/{id}/complete."""
@@ -114,9 +120,22 @@ def vnc_auth(request: Request, session: Session = Depends(get_session)):
     in_progress = session.exec(
         select(LoginSession).where(LoginSession.status.in_(("pending", "active")))
     ).first()
-    if in_progress is None:
-        raise HTTPException(status_code=403, detail="no login in progress")
-    return Response(status_code=204)
+    if in_progress is not None:
+        return Response(status_code=204)
+    # The same virtual desktop also hosts persistent account browsers. Allow
+    # the websocket only while at least one such browser is active.
+    profiles = []
+    try:
+        profiles.extend(novnc_client.profile_browsers().get("profiles", []))
+    except Exception:
+        pass
+    try:
+        profiles.extend(vpn_manager_client.profile_browsers().get("profiles", []))
+    except Exception:
+        pass
+    if any(p.get("status") in ("starting", "active", "stopping") for p in profiles):
+        return Response(status_code=204)
+    raise HTTPException(status_code=403, detail="no browser session is active")
 
 
 @router.post("/start", response_model=LoginBrowserStartResponse, status_code=status.HTTP_201_CREATED)
@@ -241,11 +260,28 @@ def complete_browser_login(
         _fail(session, row, "no sessionid cookie in payload")
         raise HTTPException(status_code=400, detail="no sessionid cookie in payload")
 
+    # A fresh login becomes the source of truth. Invalidate any previous
+    # persistent-profile callback before closing that browser, so its final
+    # cookie snapshot cannot overwrite the newly authenticated session.
+    acct = session.exec(select(Account).where(Account.username == row.username)).first()
+    if acct is not None and acct.browser_session_id:
+        account_id = acct.id
+        vpn_config_id = acct.vpn_config_id
+        acct.browser_session_id = None
+        session.add(acct)
+        session.commit()
+        try:
+            if vpn_config_id:
+                vpn_manager_client.close_profile(account_id, row.username)
+            else:
+                novnc_client.close_profile(row.username)
+        except Exception:
+            pass  # the old profile's callbacks are already invalidated
+
     # Save the account (cookies + browser user agent + proxy) → upsert DB row.
     cookie_path = account_store.save(
         row.username, payload.cookies, user_agent=payload.user_agent, proxy=payload.proxy
     )
-    acct = session.exec(select(Account).where(Account.username == row.username)).first()
     if acct is None:
         acct = Account(
             username=row.username,

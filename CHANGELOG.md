@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+- Persistent account browsers: each account can open a dedicated Chromium profile that survives restarts, seeds from the saved session, and syncs refreshed TikTok cookies back through a signed callback. See `PERSISTENT_PROFILE_FIX.md`.
+- Per-account isolated WireGuard browser workers and FYP scrolling sessions, gated by verified VPN status. See `UPGRADE_NOTES.md`.
+- ZIP cookie import with a secret-free preview/commit flow, plus full runtime backup/restore tooling under `tools/`.
+- Video link queue: paste multiple TikTok video URLs, assign existing logged-in accounts and run times, and let the scheduler save each video to Favorites and capture TikTok Share → Copy link. Only tasks whose copied link resolves to the same verified video ID are marked successful. See `VIDEO_LINK_QUEUE_AUTOMATION.md` and `VIDEO_LINK_QUEUE_QA.md`.
+
 ### Fixed
 - A proxy written as `http://host:port:user:pass` (the provider export format with a scheme added,
   which isn't valid) was rejected with an error message that showed the password. The message no

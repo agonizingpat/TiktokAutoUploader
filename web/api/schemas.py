@@ -36,6 +36,7 @@ class AccountRead(BaseModel):
     display_name: Optional[str]
     cookie_path: str
     has_valid_session: bool
+    vpn_config_id: Optional[str] = None
     proxy: Optional[str] = None  # masked: http://user:****@host:port
     created_at: datetime
     updated_at: datetime
@@ -49,6 +50,10 @@ class AccountCreate(BaseModel):
     # previous browser login) against a username. This endpoint does not log in.
     username: str = Field(min_length=1, max_length=128, pattern=USERNAME_PATTERN)
     display_name: Optional[str] = Field(default=None, max_length=128)
+
+
+class AccountVpnUpdate(BaseModel):
+    vpn_config_id: Optional[str] = Field(default=None, min_length=32, max_length=32, pattern=r"^[a-f0-9]{32}$")
 
 
 class AccountUpdate(BaseModel):
@@ -138,6 +143,7 @@ class UploadResponse(BaseModel):
     ok: bool
     message: str
     video_id: Optional[str] = None
+    uncertain: bool = False
 
 
 # ---------- schedules --------------------------------------------------------
@@ -252,6 +258,12 @@ class LoginBrowserCompleteRequest(BaseModel):
     cookies: list[dict]
     user_agent: Optional[str] = None
     proxy: Optional[str] = None
+
+
+class BrowserProfileCookieSyncRequest(BaseModel):
+    """TikTok cookies observed in a persistent account browser."""
+    cookies: list[dict]
+    user_agent: Optional[str] = None
 
 
 class LoginSessionRead(BaseModel):

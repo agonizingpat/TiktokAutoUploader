@@ -7,7 +7,7 @@
 #                 always builds it first.
 #   api         — FastAPI REST API + OpenAPI docs at /docs (port 8000)
 #   scheduler   — polling worker for scheduled uploads
-#   novnc       — virtual browser for TikTok login (stateless; the API saves accounts)
+#   novnc       — virtual desktop for temporary login and persistent account browsers
 #   webapp      — React UI served by nginx, proxies /api and /novnc (port 3000)
 #
 # Ports are bound to 127.0.0.1 so nothing is exposed outside the host.
@@ -37,6 +37,9 @@ services:
       - AUTOTOK_VIDEOS_DIR=/data/VideosDirPath
       - NOVNC_CONTROL_URL=http://novnc:7900
       - NOVNC_PUBLIC_URL=/novnc/vnc.html
+      - VPN_MANAGER_URL=http://vpn-manager:7901
+      - AUTOTOK_VPN_MANAGER_TOKEN=${AUTOTOK_VPN_MANAGER_TOKEN:-}
+      - AUTOTOK_MAX_VPN_TUNNELS=${AUTOTOK_MAX_VPN_TUNNELS:-10}
       - API_PUBLIC_URL=http://api:8000
       # Extra host names the web app is reached by, e.g. behind your own reverse proxy.
       - AUTOTOK_ALLOWED_HOSTS=${AUTOTOK_ALLOWED_HOSTS:-}
@@ -68,6 +71,8 @@ services:
       - TIKTOK_API_DB_PATH=/data/tiktok.db
       - AUTOTOK_HOME=/data/autotok
       - AUTOTOK_VIDEOS_DIR=/data/VideosDirPath
+      - VPN_MANAGER_URL=http://vpn-manager:7901
+      - AUTOTOK_VPN_MANAGER_TOKEN=${AUTOTOK_VPN_MANAGER_TOKEN:-}
       - SCHEDULER_POLL_SECONDS=30
       - SCHEDULER_CONCURRENCY=1
       # Optional cloud browser for signing uploads (README: Cloud browsers). Set in .env.
@@ -90,6 +95,13 @@ services:
         base: service:tiktok-base
     depends_on:
       - tiktok-base
+    environment:
+      - AUTOTOK_HOME=/data/autotok
+    volumes:
+      # Saved account sessions are read-only; persistent browser profiles are
+      # writable and survive noVNC/container restarts.
+      - ./data/autotok/accounts:/data/autotok/accounts:ro
+      - ./data/autotok/browser_profiles:/data/autotok/browser_profiles
     tmpfs:
       # Mitigates Chromium OOM on TikTok's heavy login page.
       - /dev/shm:size=512m
@@ -97,6 +109,88 @@ services:
     expose:
       - "6080"
       - "7900"
+    restart: unless-stopped
+
+  # Build-only image service for the per-account WireGuard browser worker.
+  vpn-worker-image:
+    image: tiktok-vpn-worker:latest
+    build:
+      context: .
+      dockerfile: web/vpn_worker/Dockerfile
+      additional_contexts:
+        base: service:tiktok-base
+    depends_on:
+      - tiktok-base
+    entrypoint: ["/bin/true"]
+    command: []
+    restart: "no"
+
+  # Narrow Docker API broker for allowlisted worker lifecycle operations.
+  docker-api-proxy:
+    image: tiktok-docker-api-proxy:latest
+    build:
+      context: .
+      dockerfile: web/docker_api_proxy/Dockerfile
+    container_name: autotok-docker-api-proxy
+    environment:
+      - AUTOTOK_HOST_DATA_ROOT=${AUTOTOK_HOST_DATA_ROOT:-}
+      - AUTOTOK_MANAGER_CONTAINER_NAME=autotok-vpn-manager
+      - AUTOTOK_VPN_WORKER_IMAGE=tiktok-vpn-worker:latest
+      - AUTOTOK_MAX_VPN_TUNNELS=${AUTOTOK_MAX_VPN_TUNNELS:-10}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    expose:
+      - "2375"
+    networks:
+      - vpn_control
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:2375/health', timeout=2).read()"]
+      interval: 15s
+      timeout: 4s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  vpn-manager:
+    image: tiktok-vpn-manager:latest
+    container_name: autotok-vpn-manager
+    build:
+      context: .
+      dockerfile: web/vpn_manager/Dockerfile
+    depends_on:
+      docker-api-proxy:
+        condition: service_healthy
+      vpn-worker-image:
+        condition: service_completed_successfully
+    environment:
+      - DOCKER_HOST=tcp://docker-api-proxy:2375
+      - AUTOTOK_VPN_MANAGER_CONTAINER=autotok-vpn-manager
+      - AUTOTOK_VPN_MANAGER_TOKEN=${AUTOTOK_VPN_MANAGER_TOKEN:-}
+      - AUTOTOK_VPN_WORKER_IMAGE=tiktok-vpn-worker:latest
+      - AUTOTOK_MAX_VPN_TUNNELS=${AUTOTOK_MAX_VPN_TUNNELS:-10}
+    volumes:
+      - ./data/autotok/accounts:/data/autotok/accounts:ro
+      - ./data/autotok/browser_profiles:/data/autotok/browser_profiles
+      - ./data/autotok/vpn_configs:/data/autotok/vpn_configs:ro
+      - ./data/autotok/vpn_worker_mounts:/data/autotok/vpn_worker_mounts
+    expose:
+      - "7901"
+    networks:
+      - default
+      - vpn_control
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7901/health', timeout=2).read()"]
+      interval: 15s
+      timeout: 4s
+      retries: 5
+      start_period: 10s
     restart: unless-stopped
 
   webapp:
@@ -110,3 +204,7 @@ services:
     ports:
       - "127.0.0.1:3000:80"
     restart: unless-stopped
+
+networks:
+  vpn_control:
+    internal: true

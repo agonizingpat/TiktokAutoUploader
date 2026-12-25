@@ -4,7 +4,9 @@ Files added here can be scheduled as local uploads by name.
 """
 from __future__ import annotations
 
+import os
 import shutil
+import tempfile
 from datetime import datetime, timezone
 from typing import List
 
@@ -38,15 +40,36 @@ def add_video(video: UploadFile = File(...)):
         name = library.safe_filename(video.filename or "")
     except ValueError as e:
         raise HTTPException(status_code=415, detail=str(e))
-    dest = library.library_dir() / name
-    partial = dest.with_name(f".{name}.part")
+    root = library.library_dir()
+    stem, suffix = os.path.splitext(name)
+    fd, partial_name = tempfile.mkstemp(prefix=".upload-", suffix=".part", dir=root)
+    partial = root / partial_name
+    dest = None
     try:
-        with open(partial, "wb") as out:
+        with os.fdopen(fd, "wb") as out:
             shutil.copyfileobj(video.file, out, length=1024 * 1024)
-        partial.replace(dest)
+        # The temporary file starts mode 0600 (mkstemp default). Videos are
+        # library assets consumed by the scheduler and ordinary host tools, so
+        # publish them readable by the project user/group (subject to umask).
+        os.chmod(partial, 0o644)
+        # A hard link publishes the completed file atomically and refuses to
+        # overwrite a file created by another simultaneous upload.
+        for index in range(10_000):
+            candidate_name = f"{stem}{suffix}" if index == 0 else f"{stem}-{index + 1}{suffix}"
+            candidate = root / candidate_name
+            try:
+                os.link(partial, candidate)
+                dest = candidate
+                break
+            except FileExistsError:
+                continue
+        if dest is None:
+            raise HTTPException(status_code=409, detail="Could not allocate a unique video filename.")
     finally:
-        if partial.exists():
+        try:
             partial.unlink()
+        except FileNotFoundError:
+            pass
     return _info(dest)
 
 

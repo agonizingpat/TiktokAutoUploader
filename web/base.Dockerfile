@@ -25,8 +25,12 @@ RUN pip install -r /app/web-requirements.txt
 # The autotok package itself.
 COPY pyproject.toml README.md LICENSE THIRD_PARTY_NOTICES.md /app/
 COPY autotok /app/autotok
+
+COPY tools/patch_playwright_cft_mirror.py /tmp/patch_playwright_cft_mirror.py
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && update-ca-certificates && rm -rf /var/lib/apt/lists/*
 RUN pip install "/app[youtube]" \
-    && python -m playwright install --with-deps chromium
+    && python /tmp/patch_playwright_cft_mirror.py \
+    && NODE_OPTIONS=--use-openssl-ca python -m playwright install --with-deps chromium
 
 ENV PYTHONPATH=/app
 

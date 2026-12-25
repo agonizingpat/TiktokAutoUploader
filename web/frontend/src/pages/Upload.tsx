@@ -127,7 +127,7 @@ export default function UploadPage() {
           youtube_url: values.youtube_url,
           options,
         });
-        return { ok: r.ok, text: r.ok ? `Published (video id ${r.video_id})` : r.message };
+        return { ok: r.ok, text: r.uncertain ? `PUBLISH STATUS UNCERTAIN — check TikTok before retrying. ${r.message}` : r.ok ? `Published (video id ${r.video_id})` : r.message };
       }
 
       if (values.source_type === "library") {
@@ -137,7 +137,7 @@ export default function UploadPage() {
           name: values.library_name,
           options,
         });
-        return { ok: r.ok, text: r.ok ? `Published (video id ${r.video_id})` : r.message };
+        return { ok: r.ok, text: r.uncertain ? `PUBLISH STATUS UNCERTAIN — check TikTok before retrying. ${r.message}` : r.ok ? `Published (video id ${r.video_id})` : r.message };
       }
 
       const fd = new FormData();
@@ -146,7 +146,7 @@ export default function UploadPage() {
       fd.append("title", values.title);
       fd.append("options_json", JSON.stringify(options));
       const r = await Uploads.file(fd);
-      return { ok: r.ok, text: r.ok ? `Published (video id ${r.video_id})` : r.message };
+      return { ok: r.ok, text: r.uncertain ? `PUBLISH STATUS UNCERTAIN — check TikTok before retrying. ${r.message}` : r.ok ? `Published (video id ${r.video_id})` : r.message };
     },
     onSuccess: m => setMessage(m),
     onError: e => setMessage({ ok: false, text: `Error: ${errorMessage(e)}` }),

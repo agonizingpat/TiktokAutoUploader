@@ -198,6 +198,25 @@ class AccountStore:
             raise
         return path
 
+    def save_new(self, account: Account) -> Path:
+        """Create a session file without ever replacing an existing file."""
+        self.root.mkdir(parents=True, exist_ok=True)
+        path = self.path_for(account.name)
+        account.updated_at = _now()
+        payload = json.dumps(account.to_dict(), indent=2)
+        fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=self.root)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(payload)
+            os.chmod(tmp, 0o600)
+            os.link(tmp, path)
+        finally:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+        return path
+
     def delete(self, name: str) -> bool:
         """Delete the saved session (and its legacy file, if any)."""
         removed = False

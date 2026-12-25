@@ -1,4 +1,7 @@
 from datetime import datetime, timedelta, timezone
+import os
+import stat
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -90,7 +93,7 @@ def test_file_upload_streams_and_reports_video_id(client, saved_account, uploads
     r = client.post("/api/uploads/file", data={"username": "alice", "title": "hi",
                     "options_json": '{"visibility_type": 1, "allow_duet": 1}'},
                     files={"video": ("clip.mp4", big, "video/mp4")})
-    assert r.status_code == 200 and r.json() == {"ok": True, "message": "published", "video_id": "v1"}
+    assert r.status_code == 200 and r.json() == {"ok": True, "message": "published", "video_id": "v1", "uncertain": False}
     (_, path, _, options) = uploads[0]
     assert options["visibility_type"] == 1 and options["allow_duet"] == 1
     assert path.endswith(".mp4")
@@ -116,6 +119,8 @@ def test_video_library_add_and_delete(client):
     assert r.status_code == 201 and r.json()["name"] == "my clip_.mp4"
     r2 = client.post("/api/videos", files={"video": ("my clip!.mp4", b"abc", "video/mp4")})
     assert r2.json()["name"] == "my clip_-2.mp4"
+    saved_video = Path(os.environ["AUTOTOK_VIDEOS_DIR"]) / "my clip_.mp4"
+    assert stat.S_IMODE(saved_video.stat().st_mode) == 0o644
     assert client.post("/api/videos", files={"video": ("x.exe", b"a", "x")}).status_code == 415
     assert client.delete("/api/videos/my clip_.mp4").status_code == 204
     assert client.delete("/api/videos/..%2F..%2Fetc").status_code in (404, 405)
@@ -230,6 +235,53 @@ def test_delete_account_with_schedules(client, saved_account, video_file):
     client.patch(f"/api/schedules/{sched['id']}", json={"status": "cancelled"})
     assert client.delete(f"/api/accounts/{acct['id']}").status_code == 204
     assert client.get("/api/schedules").json() == []
+
+
+def test_delete_account_with_fyp_history(client, saved_account):
+    import uuid
+    from sqlmodel import Session, select
+    from api.models import FYPEvent, FYPSession
+
+    acct = _import(client)[0]
+    with Session(api_db.engine) as s:
+        sess = FYPSession(id=uuid.uuid4().hex, account_id=acct["id"], status="running")
+        s.add(sess)
+        s.flush()
+        s.add(FYPEvent(session_id=sess.id, event_type="test", message="x"))
+        s.commit()
+        sid = sess.id
+
+    assert client.delete(f"/api/accounts/{acct['id']}").status_code == 409
+    with Session(api_db.engine) as s:
+        s.get(FYPSession, sid).status = "completed"
+        s.add(s.get(FYPSession, sid))
+        s.commit()
+    assert client.delete(f"/api/accounts/{acct['id']}").status_code == 204
+    with Session(api_db.engine) as s:
+        assert s.exec(select(FYPSession).where(FYPSession.account_id == acct["id"])).first() is None
+        assert s.exec(select(FYPEvent).where(FYPEvent.session_id == sid)).first() is None
+
+
+def test_delete_vpn_account_closes_isolated_worker(client, saved_account, monkeypatch):
+    acct = _import(client)[0]
+    from sqlmodel import Session
+    from api.models import Account
+    with Session(api_db.engine) as db_session:
+        row = db_session.get(Account, acct["id"])
+        row.vpn_config_id = "a" * 32
+        db_session.add(row)
+        db_session.commit()
+    calls = []
+    monkeypatch.setattr(
+        "api.services.vpn_manager_client.close_profile",
+        lambda *args, **kwargs: calls.append(("vpn", args, kwargs)) or {"status": "closed"},
+    )
+    monkeypatch.setattr(
+        "api.services.novnc_client.close_profile",
+        lambda *args, **kwargs: calls.append(("novnc", args, kwargs)) or {"status": "closed"},
+    )
+    assert client.delete(f"/api/accounts/{acct['id']}").status_code == 204
+    assert calls == [("vpn", (acct["id"], "alice"), {"delete_data": True})]
 
 
 def test_new_login_replaces_abandoned_one(client, monkeypatch):
@@ -351,3 +403,118 @@ def test_vnc_websocket_only_for_the_app_during_a_login(client, engine):
     assert check("http://localhost:9999") == 403  # another app on this machine
     assert check("http://127.0.0.1:3000") == 403  # a different origin from the app's
     assert check("null") == 403
+
+
+def test_private_video_schedule_is_rejected_by_api(client, saved_account, video_file):
+    _import(client)
+    when = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    response = client.post("/api/schedules", json={
+        "username": "alice", "title": "private", "source_type": "local",
+        "source_ref": "clip.mp4", "scheduled_for": when,
+        "options": {"visibility_type": 1},
+    })
+    assert response.status_code == 400
+    assert "cannot be scheduled" in response.json()["detail"]
+
+
+def test_persistent_account_browser_api(client, saved_account, monkeypatch):
+    acct = _import(client)[0]
+    profile_sid = "s" * 32
+    monkeypatch.setattr("api.services.novnc_client.profile_browsers", lambda: {"profiles": [{
+        "username": "alice", "session_id": profile_sid, "status": "active", "error": None,
+    }]})
+    assert client.get("/api/accounts/browser-profiles").json()["profiles"][0]["username"] == "alice"
+    from sqlmodel import Session
+    from api.models import Account
+    with Session(api_db.engine) as db_session:
+        row = db_session.get(Account, acct["id"])
+        row.browser_session_id = profile_sid
+        db_session.add(row)
+        db_session.commit()
+
+    monkeypatch.setattr("api.services.novnc_client.open_profile", lambda username, **kwargs: {
+        "username": username, "session_id": profile_sid, "status": "starting", "reused": False,
+    })
+    opened = client.post(f"/api/accounts/{acct['id']}/browser-profile/open")
+    assert opened.status_code == 202
+    assert opened.json()["vnc_url"].endswith(f"session={profile_sid}")
+
+    monkeypatch.setattr("api.services.novnc_client.close_profile", lambda username, **kwargs: {
+        "username": username, "status": "stopping",
+    })
+    closed = client.delete(f"/api/accounts/{acct['id']}/browser-profile")
+    assert closed.status_code == 202 and closed.json()["status"] == "stopping"
+
+
+def test_persistent_profile_cookie_sync_is_signed_and_updates_cookie_store(client, saved_account):
+    from api.routers.login import profile_callback_token
+    from autotok import AccountStore
+
+    acct = _import(client)[0]
+    sid = "d" * 32
+    from sqlmodel import Session
+    from api.models import Account
+    with Session(api_db.engine) as db_session:
+        row = db_session.get(Account, acct["id"])
+        row.browser_session_id = sid
+        db_session.add(row)
+        db_session.commit()
+    path = f"/api/accounts/{acct['id']}/browser-profile/sync?session_id={sid}"
+    payload = {
+        "cookies": [
+            {"name": "sessionid", "value": "new-session", "domain": ".tiktok.com", "path": "/"},
+            {"name": "tt-target-idc", "value": "new-dc", "domain": ".tiktok.com", "path": "/"},
+            {"name": "ignored", "value": "x", "domain": ".tiktok.com.evil.example", "path": "/"},
+        ],
+        "user_agent": "Browser UA",
+    }
+    token = profile_callback_token("alice", sid)
+    with Session(api_db.engine) as db_session:
+        row = db_session.get(Account, acct["id"])
+        row.browser_session_id = "e" * 32
+        db_session.add(row)
+        db_session.commit()
+    assert client.post(path, json=payload, headers={"X-AutoTok-Profile-Token": token}).status_code == 403
+    with Session(api_db.engine) as db_session:
+        row = db_session.get(Account, acct["id"])
+        row.browser_session_id = sid
+        db_session.add(row)
+        db_session.commit()
+    response = client.post(path, json=payload, headers={"X-AutoTok-Profile-Token": token})
+    assert response.status_code == 200 and response.json()["cookie_count"] == 2
+    saved = AccountStore().load("alice")
+    assert saved.session_id == "new-session"
+    assert saved.user_agent == "Browser UA"
+
+def test_create_persistent_profile_without_login(client):
+    from autotok import AccountStore
+    response = client.post("/api/accounts/browser-profile/create", json={"username": "fresh_creator"})
+    assert response.status_code == 201
+    body = response.json()
+    assert body["username"] == "fresh_creator" and body["has_valid_session"] is False
+    saved = AccountStore().load("fresh_creator")
+    assert saved.cookies == [] and not saved.has_session
+    duplicate = client.post("/api/accounts/browser-profile/create", json={"username": "fresh_creator"})
+    assert duplicate.status_code == 409
+
+
+def test_profile_cookie_sync_accepts_logged_out_cookie_jar(client):
+    from autotok import AccountStore
+    from api.routers.login import profile_callback_token
+    created = client.post("/api/accounts/browser-profile/create", json={"username": "fresh_creator"}).json()
+    sid = "f" * 32
+    from sqlmodel import Session
+    from api.models import Account
+    with Session(api_db.engine) as db_session:
+        row = db_session.get(Account, created["id"])
+        row.browser_session_id = sid
+        db_session.add(row)
+        db_session.commit()
+    path = f"/api/accounts/{created['id']}/browser-profile/sync?session_id={sid}"
+    token = profile_callback_token("fresh_creator", sid)
+    payload = {"cookies": [{"name": "ttwid", "value": "browser-cookie", "domain": ".tiktok.com", "path": "/"}], "user_agent": "Chrome"}
+    response = client.post(path, json=payload, headers={"X-AutoTok-Profile-Token": token})
+    assert response.status_code == 200 and response.json()["cookie_count"] == 1
+    saved = AccountStore().load("fresh_creator")
+    assert saved.cookies[0]["name"] == "ttwid" and not saved.has_session
+    assert client.get(f"/api/accounts/{created['id']}").json()["has_valid_session"] is False

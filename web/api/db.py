@@ -69,13 +69,14 @@ def init_db() -> None:
     """Create tables if they don't exist. Idempotent."""
     # Import models so SQLModel.metadata sees them.
     from api import models  # noqa: F401
+    from api import models_video_link_tasks  # noqa: F401
 
     SQLModel.metadata.create_all(engine)
     _migrate(engine)
 
 
 # Stored in SQLite's PRAGMA user_version once every step of _migrate has finished.
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 7
 
 
 def _migrate(eng: Engine) -> None:
@@ -98,11 +99,73 @@ def _migrate(eng: Engine) -> None:
                 if "duplicate column name" not in str(exc).lower():
                     raise
                 # The other container added it at the same moment.
+        # Retire the optional external-profile integration. Keep legacy DB
+        # columns untouched for compatibility, but convert those rows to cookie
+        # accounts that must be checked/re-logged-in. Never delete account rows.
+        accounts_exists = conn.exec_driver_sql(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='accounts'"
+        ).first() is not None
+        if accounts_exists:
+            account_columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(accounts)")}
+            if "browser_session_id" not in account_columns:
+                try:
+                    conn.exec_driver_sql("ALTER TABLE accounts ADD COLUMN browser_session_id VARCHAR(32)")
+                except OperationalError as exc:
+                    if "duplicate column name" not in str(exc).lower():
+                        raise
+            if "vpn_config_id" not in account_columns:
+                try:
+                    conn.exec_driver_sql("ALTER TABLE accounts ADD COLUMN vpn_config_id VARCHAR(32)")
+                except OperationalError as exc:
+                    if "duplicate column name" not in str(exc).lower():
+                        raise
+            if "auth_type" in account_columns:
+                legacy_clear = [
+                    f"{column} = NULL"
+                    for column in ("ml_connection_id", "ml_profile_id", "ml_folder_id", "ml_workspace_id", "ml_browser_type")
+                    if column in account_columns
+                ]
+                assignments = ["auth_type = 'cookie'"]
+                if "has_valid_session" in account_columns:
+                    assignments.append("has_valid_session = 0")
+                assignments.extend(legacy_clear)
+                conn.exec_driver_sql(
+                    "UPDATE accounts SET " + ", ".join(assignments) + " WHERE auth_type = 'multilogin'"
+                )
+        conn.exec_driver_sql("DROP INDEX IF EXISTS uq_accounts_ml_profile")
         # Jobs that failed this way before the column existed.
         conn.exec_driver_sql(
             "UPDATE scheduled_uploads SET publish_uncertain = 1 WHERE status = 'failed' AND "
             "(result_text LIKE '%may or may not%' OR result_text LIKE 'unexpected error:%')"
         )
+        # FYP tables are created by SQLModel.metadata.create_all; these indexes
+        # are the concurrency boundary for one live session per account. Older
+        # databases migrated directly (without create_all) may not have them yet.
+        fyp_table_exists = conn.exec_driver_sql(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='fyp_sessions'"
+        ).first() is not None
+        if fyp_table_exists:
+            conn.exec_driver_sql(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_fyp_active_account "
+                "ON fyp_sessions(account_id) WHERE status IN "
+                "('queued','validating','checking_vpn','starting_browser','opening_fyp',"
+                "'scrolling','paused','recovering','stopping')"
+            )
+            conn.exec_driver_sql(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_fyp_idempotency_key "
+                "ON fyp_sessions(idempotency_key) WHERE idempotency_key IS NOT NULL"
+            )
+        fyp_configs_exists = conn.exec_driver_sql(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='fyp_configs'"
+        ).first() is not None
+        if fyp_configs_exists:
+            fyp_config_columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(fyp_configs)")}
+            if "target_url" not in fyp_config_columns:
+                try:
+                    conn.exec_driver_sql("ALTER TABLE fyp_configs ADD COLUMN target_url VARCHAR(500) NOT NULL DEFAULT ''")
+                except OperationalError as exc:
+                    if "duplicate column name" not in str(exc).lower():
+                        raise
         conn.exec_driver_sql(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 

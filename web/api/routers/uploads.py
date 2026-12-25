@@ -74,7 +74,7 @@ def upload_file(
 
     if outcome.ok:
         _touch_last_used(session, acct)
-    return UploadResponse(ok=outcome.ok, message=outcome.message, video_id=outcome.video_id)
+    return UploadResponse(ok=outcome.ok, message=outcome.message, video_id=outcome.video_id, uncertain=outcome.uncertain)
 
 
 @router.post("/youtube", response_model=UploadResponse)
@@ -92,7 +92,7 @@ def upload_youtube(
     )
     if outcome.ok:
         _touch_last_used(session, acct)
-    return UploadResponse(ok=outcome.ok, message=outcome.message, video_id=outcome.video_id)
+    return UploadResponse(ok=outcome.ok, message=outcome.message, video_id=outcome.video_id, uncertain=outcome.uncertain)
 
 
 @router.post("/library", response_model=UploadResponse)
@@ -110,4 +110,4 @@ def upload_library(
     )
     if outcome.ok:
         _touch_last_used(session, acct)
-    return UploadResponse(ok=outcome.ok, message=outcome.message, video_id=outcome.video_id)
+    return UploadResponse(ok=outcome.ok, message=outcome.message, video_id=outcome.video_id, uncertain=outcome.uncertain)

@@ -260,3 +260,42 @@ def test_an_interrupted_migration_is_finished_on_the_next_start(tmp_path):
         version = conn.exec_driver_sql("PRAGMA user_version").scalar()
     eng.dispose()
     assert flag == 1 and version == api_db.SCHEMA_VERSION
+
+
+def test_legacy_external_profile_rows_are_retired_without_deleting_accounts(tmp_path):
+    from sqlalchemy import create_engine
+
+    path = tmp_path / "legacy-profiles.db"
+    old = create_engine(f"sqlite:///{path}")
+    with old.begin() as conn:
+        conn.exec_driver_sql(
+            "CREATE TABLE scheduled_uploads (id INTEGER PRIMARY KEY, status TEXT, result_text TEXT, "
+            "publish_uncertain BOOLEAN NOT NULL DEFAULT 0)"
+        )
+        conn.exec_driver_sql(
+            "CREATE TABLE accounts (id INTEGER PRIMARY KEY, username TEXT, has_valid_session BOOLEAN NOT NULL, "
+            "auth_type TEXT, ml_connection_id TEXT, ml_profile_id TEXT, ml_folder_id TEXT, "
+            "ml_workspace_id TEXT, ml_browser_type TEXT)"
+        )
+        conn.exec_driver_sql(
+            "INSERT INTO accounts VALUES (1, 'old-profile', 1, 'multilogin', 'c1', 'p1', 'f1', 'w1', 'chrome')"
+        )
+        conn.exec_driver_sql(
+            "CREATE UNIQUE INDEX uq_accounts_ml_profile ON accounts(ml_connection_id, ml_profile_id) "
+            "WHERE auth_type = 'multilogin' AND ml_profile_id IS NOT NULL"
+        )
+    old.dispose()
+
+    eng = api_db.make_engine(f"sqlite:///{path}")
+    api_db._migrate(eng)
+    with eng.connect() as conn:
+        row = conn.exec_driver_sql(
+            "SELECT username, has_valid_session, auth_type, ml_connection_id FROM accounts WHERE id = 1"
+        ).one()
+        index = conn.exec_driver_sql(
+            "SELECT name FROM sqlite_master WHERE type='index' AND name='uq_accounts_ml_profile'"
+        ).first()
+        columns = {r[1] for r in conn.exec_driver_sql("PRAGMA table_info(accounts)")}
+    eng.dispose()
+    assert row == ("old-profile", 0, "cookie", None)
+    assert index is None and "browser_session_id" in columns

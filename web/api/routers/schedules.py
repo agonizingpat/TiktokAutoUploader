@@ -53,6 +53,8 @@ def create_schedule(
     acct = session.exec(select(Account).where(Account.username == payload.username)).first()
     if not acct:
         raise HTTPException(status_code=404, detail=f"account '{payload.username}' not found")
+    if payload.options.visibility_type != 0:
+        raise HTTPException(status_code=400, detail="Private videos cannot be scheduled; upload them immediately instead.")
 
     source_ref = payload.source_ref
     if payload.source_type == "local":

@@ -10,6 +10,11 @@ import os
 
 import httpx
 
+
+class BrowserOwnerError(RuntimeError):
+    pass
+
+
 _CONTROL_BASE = os.getenv("NOVNC_CONTROL_URL", "http://novnc:7900")
 _VNC_EXTERNAL_BASE = os.getenv("NOVNC_PUBLIC_URL", "/novnc/vnc.html")
 _TIMEOUT = 10.0
@@ -54,3 +59,66 @@ def stop_browser(session_id: str) -> None:
             client.delete(f"{_CONTROL_BASE}/browser/{session_id}")
     except httpx.HTTPError:
         pass
+
+
+def open_profile(username: str, *, session_id: str, callback_url: str, callback_token: str) -> dict:
+    """Open a persistent Chromium profile seeded from the saved account session."""
+    with httpx.Client(timeout=_TIMEOUT) as client:
+        r = client.post(
+            f"{_CONTROL_BASE}/browser/profile/open",
+            json={"username": username, "session_id": session_id,
+                  "callback_url": callback_url, "callback_token": callback_token},
+        )
+        r.raise_for_status()
+        return r.json()
+
+
+def profile_browsers() -> dict:
+    """Return the persistent account browsers currently known to noVNC."""
+    with httpx.Client(timeout=_TIMEOUT) as client:
+        r = client.get(f"{_CONTROL_BASE}/browser/profiles")
+        r.raise_for_status()
+        return r.json()
+
+
+def close_profile(username: str, *, delete_data: bool = False, timeout: float = _TIMEOUT) -> dict:
+    """Ask noVNC to close one persistent account browser."""
+    with httpx.Client(timeout=timeout) as client:
+        r = client.delete(
+            f"{_CONTROL_BASE}/browser/profile/{username}", params={"delete_data": str(delete_data).lower()}
+        )
+        r.raise_for_status()
+        return r.json()
+
+
+def profile_status(username: str, timeout: float = _TIMEOUT) -> dict | None:
+    """Return the owner's current status for one persistent profile, if known."""
+    try:
+        profiles = profile_browsers()
+    except Exception:
+        return None
+    for profile in profiles.get("profiles", []):
+        if profile.get("username") == username:
+            return profile
+    return None
+
+
+def profile_command(username: str, action: str, payload: dict | None = None, timeout: float = 15.0) -> dict:
+    """Send a serialized command to an already-owned persistent profile."""
+    try:
+        with httpx.Client(timeout=timeout + 10.0) as client:
+            r = client.post(
+                f"{_CONTROL_BASE}/browser/profile/{username}/command",
+                json={"action": action, "payload": payload or {}, "timeout": timeout},
+            )
+            r.raise_for_status()
+            return r.json()
+    except httpx.HTTPStatusError as e:
+        detail = "browser command failed"
+        try:
+            detail = e.response.json().get("detail", detail)
+        except Exception:
+            pass
+        raise BrowserOwnerError(str(detail)) from e
+    except Exception as e:
+        raise BrowserOwnerError(f"browser command failed: {e}") from e

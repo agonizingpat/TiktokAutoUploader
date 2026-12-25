@@ -19,8 +19,13 @@ class Account(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
     username: str = Field(index=True, unique=True, max_length=128)
     display_name: Optional[str] = Field(default=None, max_length=128)
-    cookie_path: str  # absolute path to tiktok_session-{username}.cookie
+    # Account sessions live in the shared AutoTok JSON account store.
+    cookie_path: str = Field(default="")
     has_valid_session: bool = Field(default=True)
+    # Active noVNC persistent-browser session, used to reject stale cookie callbacks.
+    browser_session_id: Optional[str] = Field(default=None, max_length=32)
+    # Proton WireGuard config assigned to this browser profile; publishing never uses it.
+    vpn_config_id: Optional[str] = Field(default=None, max_length=32)
     created_at: datetime = Field(default_factory=now_utc)
     updated_at: datetime = Field(default_factory=now_utc)
     last_used_at: Optional[datetime] = Field(default=None)
@@ -75,3 +80,52 @@ class LoginSession(SQLModel, table=True):
 
     started_at: datetime = Field(default_factory=now_utc)
     completed_at: Optional[datetime] = Field(default=None)
+
+
+# ---------- FYP session management -----------------------------------------
+
+class FYPConfig(SQLModel, table=True):
+    __tablename__ = "fyp_configs"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    name: str = Field(max_length=80, index=True)
+    duration_seconds: int = Field(default=900, ge=30, le=86400)
+    max_videos: int = Field(default=100, ge=1, le=10000)
+    load_timeout_seconds: int = Field(default=30, ge=5, le=180)
+    recovery_attempts: int = Field(default=2, ge=0, le=10)
+    scroll_interval_ms: int = Field(default=2500, ge=250, le=60000)
+    target_url: str = Field(default="", max_length=500)
+    created_at: datetime = Field(default_factory=now_utc)
+    updated_at: datetime = Field(default_factory=now_utc)
+
+
+class FYPSession(SQLModel, table=True):
+    __tablename__ = "fyp_sessions"
+
+    id: str = Field(primary_key=True, max_length=32)
+    account_id: int = Field(foreign_key="accounts.id", index=True)
+    config_id: Optional[int] = Field(default=None, foreign_key="fyp_configs.id")
+    status: str = Field(default="queued", index=True, max_length=24)
+    target_url: str = Field(default="", max_length=500)
+    started_at: Optional[datetime] = Field(default=None)
+    ended_at: Optional[datetime] = Field(default=None)
+    videos_encountered: int = Field(default=0, ge=0)
+    scrolls: int = Field(default=0, ge=0)
+    last_activity_at: Optional[datetime] = Field(default=None)
+    heartbeat_at: Optional[datetime] = Field(default=None)
+    worker_id: Optional[str] = Field(default=None, max_length=128)
+    last_error: Optional[str] = Field(default=None, max_length=1000)
+    vpn_worker_id: Optional[str] = Field(default=None, max_length=128)
+    idempotency_key: Optional[str] = Field(default=None, index=True, max_length=128)
+    created_at: datetime = Field(default_factory=now_utc)
+    updated_at: datetime = Field(default_factory=now_utc)
+
+
+class FYPEvent(SQLModel, table=True):
+    __tablename__ = "fyp_events"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    session_id: str = Field(foreign_key="fyp_sessions.id", index=True, max_length=32)
+    event_type: str = Field(max_length=40, index=True)
+    message: str = Field(default="", max_length=1000)
+    created_at: datetime = Field(default_factory=now_utc, index=True)

@@ -5,6 +5,8 @@ import UploadPage from "./pages/Upload";
 import SchedulesPage from "./pages/Schedules";
 import LoginPage from "./pages/Login";
 import VideosPage from "./pages/Videos";
+import FYPPage from "./pages/FYP";
+import VideoLinkQueuePage from "./pages/VideoLinkQueue";
 
 export default function App() {
   return (
@@ -19,6 +21,8 @@ export default function App() {
           <Route path="/login" element={<LoginPage />} />
           <Route path="/login/:sessionId" element={<LoginPage />} />
           <Route path="/videos" element={<VideosPage />} />
+          <Route path="/fyp" element={<FYPPage />} />
+          <Route path="/video-links" element={<VideoLinkQueuePage />} />
         </Routes>
       </main>
     </div>

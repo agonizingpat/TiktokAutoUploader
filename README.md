@@ -249,6 +249,44 @@ AUTOTOK_BROWSER=browserbase
 BROWSERBASE_API_KEY=bb_live_...
 ```
 
+### Docker control panel: persistent account browsers and backups
+
+The Docker control panel supports opening a saved cookie account in a visible Chromium window.
+Open **Accounts → Open Profile** to start it, and use **Close Profile** when you are finished.
+Each account has its own persistent Chromium user-data directory under
+`data/autotok/browser_profiles/<account>`. The first launch seeds it from the saved account JSON
+cookies. If you log in again inside that visible browser and TikTok changes the session ID, the browser
+syncs the new TikTok cookies back to AutoTok through a signed internal callback. Publishing therefore
+continues using the existing cookie-based uploader with the refreshed saved session.
+
+Opening or closing a GUI browser does not launch a browser for a publishing job or change the
+scheduler's publishing mechanism.
+
+**Full runtime backup** (stop/start is handled automatically):
+
+```bash
+./tools/backup_autotok.sh
+```
+
+The ZIP includes the SQLite database, account sessions, proxies, videos, persistent Chromium profiles,
+legacy runtime files, Compose configuration and `.env` when present. Regenerable browser caches and
+temporary files are omitted. It contains account cookies and proxy credentials; keep it private. The
+backup is checksum-verified before it is saved.
+
+**Verify or restore a backup:**
+
+```bash
+python3 tools/autotok_backup.py verify backups/AutoTok-backup-YYYYMMDD-HHMMSS-ffffff.zip
+./tools/restore_autotok.sh backups/AutoTok-backup-YYYYMMDD-HHMMSS-ffffff.zip
+```
+
+Restore creates a separate pre-restore safety ZIP before replacing the runtime data. The backed-up
+`.env` is not overwritten unless you explicitly add `--restore-env` after the archive path.
+
+Legacy external-profile integration has been retired. Existing linked-profile database rows are
+retained as ordinary cookie accounts requiring session validation or re-login; their records are not
+automatically deleted.
+
 ### Where next?
 
 | I want to... | See |
