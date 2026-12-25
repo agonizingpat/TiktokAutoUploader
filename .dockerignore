@@ -20,3 +20,9 @@ tests/
 !.env.example
 launch-video/
 docs/media/
+
+# Local review/backup artifacts — never part of an image.
+backups/
+autotok_fyp_v5/
+*.before-*
+*.backup
