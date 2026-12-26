@@ -1,19 +1,21 @@
 [Unit]
 Description=AutoTok automatic deployment from GitHub (fork/main)
 Documentation=file:///home/user/TiktokAutoUploader/deploy/README.md
-After=network-online.target docker.service
 Wants=network-online.target
+After=network-online.target docker.service
 Requires=docker.service
 
 [Service]
 Type=oneshot
+# Root is needed for Docker and for the backup to read root-owned browser
+# files. Git commands inside the script run as the repo owner via runuser.
 User=root
 EnvironmentFile=-/etc/default/autotok-deploy
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=/usr/local/sbin/autotok-deploy
-# Rebuilding the base image (Playwright + Chromium) can take a while.
+SyslogIdentifier=autotok-deploy
+# A full rebuild of the base image (Playwright + Chromium) can be slow.
 TimeoutStartSec=90min
 Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7
-PrivateTmp=true
-NoNewPrivileges=true

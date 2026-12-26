@@ -2,10 +2,11 @@
 Description=Check for AutoTok deployments every 3 minutes
 
 [Timer]
-OnBootSec=3min
-# 3 minutes after the previous check finished, so runs never pile up.
-OnUnitInactiveSec=3min
-AccuracySec=15s
+# Every 3 minutes on the clock. systemd never starts the service again while
+# a previous run is still active, and the script also holds a lock.
+OnCalendar=*:0/3
+AccuracySec=10s
+Persistent=false
 Unit=autotok-deploy.service
 
 [Install]
