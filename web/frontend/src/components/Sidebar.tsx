@@ -1,5 +1,5 @@
 import { NavLink } from "react-router-dom";
-import { Users, Upload, Calendar, Film, LogIn, Activity, Link2 } from "lucide-react";
+import { Users, Upload, Calendar, Film, LogIn, Activity, Link2, Brain } from "lucide-react";
 import clsx from "clsx";
 
 const items = [
@@ -10,6 +10,7 @@ const items = [
   { to: "/login", label: "Browser login", icon: LogIn },
   { to: "/fyp", label: "FYP sessions", icon: Activity },
   { to: "/video-links", label: "Video link queue", icon: Link2 },
+  { to: "/thought", label: "Thought", icon: Brain },
 ];
 
 export default function Sidebar() {

@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse
 
 import autotok
 from api.db import init_db
-from api.routers import accounts, fyp, login, proxy, schedules, uploads, vpn, videos, video_link_tasks
+from api.routers import accounts, activity, fyp, login, proxy, schedules, uploads, vpn, videos, video_link_tasks
 from api.security import allowed_hosts, hostname
 from api.services.fyp import worker as fyp_worker
 from autotok import settings
@@ -94,6 +94,7 @@ def create_app() -> FastAPI:
     app.include_router(vpn.router)
     app.include_router(fyp.router)
     app.include_router(video_link_tasks.router)
+    app.include_router(activity.router)
     return app
 
 

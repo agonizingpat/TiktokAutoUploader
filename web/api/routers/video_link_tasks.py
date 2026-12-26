@@ -10,6 +10,7 @@ from sqlmodel import Session, select
 from api.db import get_session, now_utc
 from api.models import Account
 from api.models_video_link_tasks import VideoLinkTask
+from api.services import activity as activity_log
 
 router = APIRouter(prefix="/api/video-link-tasks", tags=["video-link-tasks"])
 ALLOWED_HOSTS = {"www.tiktok.com", "tiktok.com", "m.tiktok.com", "vm.tiktok.com", "vt.tiktok.com"}
@@ -137,6 +138,10 @@ def create_tasks_bulk(payload: TaskBulkCreate, session: Session = Depends(get_se
     session.commit()
     for row in rows:
         session.refresh(row)
+    activity_log.record(
+        source="video_link", level="info",
+        message=f"{len(rows)} video link task(s) scheduled in bulk",
+    )
     return [serialize(row, accounts[row.account_id]) for row in rows]
 
 
@@ -155,6 +160,11 @@ def create_task(payload: TaskCreate, session: Session = Depends(get_session)):
     session.add(task)
     session.commit()
     session.refresh(task)
+    activity_log.record(
+        source="video_link", level="info", account=account.username,
+        ref=f"video_link:{task.id}",
+        message=f"video link task scheduled: {payload.action_type} {payload.video_url[:120]}",
+    )
     return serialize(task, account)
 
 
@@ -175,6 +185,11 @@ def retry_task(task_id: int, session: Session = Depends(get_session)):
     session.add(task)
     session.commit()
     session.refresh(task)
+    activity_log.record(
+        source="video_link", level="info", account=account.username,
+        ref=f"video_link:{task.id}",
+        message=f"video link task re-queued: {task.video_url[:120]}",
+    )
     return serialize(task, account)
 
 

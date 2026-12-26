@@ -16,6 +16,7 @@ from sqlmodel import Session, select
 
 from api.db import get_session, now_utc
 from api.models import Account, ScheduledUpload
+from api.services import activity as activity_log
 from api.schemas import (
     ScheduledUploadCreate,
     ScheduledUploadRead,
@@ -77,6 +78,11 @@ def create_schedule(
     session.add(row)
     session.commit()
     session.refresh(row)
+    activity_log.record(
+        source="schedule", level="info", account=acct.username,
+        ref=f"schedule:{row.id}",
+        message=f"upload scheduled for {payload.scheduled_for.isoformat()}: {payload.title}",
+    )
     return row
 
 
@@ -128,6 +134,14 @@ def update_schedule(
     if result.rowcount != 1:
         raise HTTPException(status_code=409, detail="the job changed while you were editing it; refresh and try again")
     session.refresh(row)
+    acct = session.get(Account, row.account_id)
+    new_status = payload.status
+    if new_status == "cancelled":
+        activity_log.record(source="schedule", level="info", account=acct.username if acct else None,
+                            ref=f"schedule:{row.id}", message=f"scheduled upload cancelled: {row.title}")
+    elif new_status == "pending" and row.status == "pending":
+        activity_log.record(source="schedule", level="info", account=acct.username if acct else None,
+                            ref=f"schedule:{row.id}", message=f"failed upload re-queued: {row.title}")
     return row
 
 

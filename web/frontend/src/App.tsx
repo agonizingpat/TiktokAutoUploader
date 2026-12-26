@@ -7,6 +7,7 @@ import LoginPage from "./pages/Login";
 import VideosPage from "./pages/Videos";
 import FYPPage from "./pages/FYP";
 import VideoLinkQueuePage from "./pages/VideoLinkQueue";
+import ThoughtPage from "./pages/Thought";
 
 export default function App() {
   return (
@@ -23,6 +24,7 @@ export default function App() {
           <Route path="/videos" element={<VideosPage />} />
           <Route path="/fyp" element={<FYPPage />} />
           <Route path="/video-links" element={<VideoLinkQueuePage />} />
+          <Route path="/thought" element={<ThoughtPage />} />
         </Routes>
       </main>
     </div>

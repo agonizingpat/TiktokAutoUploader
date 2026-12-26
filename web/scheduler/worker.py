@@ -27,6 +27,7 @@ import api.db as _api_db
 from api.db import now_utc
 from api.models import Account, ScheduledUpload
 from api.models_video_link_tasks import VideoLinkTask
+from api.services import activity as activity_log
 from api.services.fyp import browser as fyp_browser
 from api.services import tiktok_adapter, youtube
 from api.services import videos as library
@@ -54,6 +55,7 @@ def reclaim_stale(session: Session) -> int:
             )
         )
     ).all()
+    reclaimed = []
     for r in rows:
         r.status = "failed"
         r.publish_uncertain = True
@@ -63,8 +65,16 @@ def reclaim_stale(session: Session) -> int:
         )
         r.updated_at = now_utc()
         session.add(r)
+        acct = session.get(Account, r.account_id)
+        reclaimed.append((r.id, acct.username if acct else None, r.title))
     if rows:
         session.commit()
+    for schedule_id, username, title in reclaimed:
+        activity_log.record(
+            source="schedule", level="error", account=username,
+            ref=f"schedule:{schedule_id}",
+            message=f"upload #{schedule_id} marked failed: scheduler stopped mid-upload ({title})",
+        )
     return len(rows)
 
 
@@ -142,6 +152,11 @@ def run_one(row: ScheduledUpload) -> UploadOutcome:
             return UploadOutcome(ok=False, message="account row missing")
         username = acct.username
 
+    activity_log.record(
+        source="schedule", level="info", account=username,
+        ref=f"schedule:{row.id}",
+        message=f"scheduled upload started: {row.title} ({row.source_type})",
+    )
     if row.source_type == "youtube":
         try:
             video_path = youtube.download(row.source_ref)
@@ -166,11 +181,12 @@ def finalize(schedule_id: int, outcome: UploadOutcome) -> None:
         if not row:
             return
         now = now_utc()
+        acct = s.get(Account, row.account_id)
+        username = acct.username if acct else None
         if outcome.ok:
             row.status = "succeeded"
             row.publish_uncertain = False
             row.result_text = f"published (video id {outcome.video_id})" if outcome.video_id else "published"
-            acct = s.get(Account, row.account_id)
             if acct:
                 acct.last_used_at = now
                 s.add(acct)
@@ -190,6 +206,27 @@ def finalize(schedule_id: int, outcome: UploadOutcome) -> None:
         row.updated_at = now
         s.add(row)
         s.commit()
+        title = row.title
+        final_status = row.status
+        attempts = row.attempts
+    if outcome.ok:
+        activity_log.record(
+            source="schedule", level="success", account=username,
+            ref=f"schedule:{schedule_id}",
+            message=f"upload published: {title}" + (f" (video id {outcome.video_id})" if outcome.video_id else ""),
+        )
+    elif final_status == "pending":
+        activity_log.record(
+            source="schedule", level="warning", account=username,
+            ref=f"schedule:{schedule_id}",
+            message=f"upload attempt {attempts} failed, will retry: {outcome.message} ({title})",
+        )
+    else:
+        activity_log.record(
+            source="schedule", level="error", account=username,
+            ref=f"schedule:{schedule_id}",
+            message=f"upload failed: {outcome.message} ({title})",
+        )
 
 
 def reclaim_stale_video_link_tasks(session: Session) -> int:
@@ -201,6 +238,7 @@ def reclaim_stale_video_link_tasks(session: Session) -> int:
             VideoLinkTask.started_at < cutoff,
         )
     ).all()
+    reclaimed = []
     for row in rows:
         row.status = "failed"
         row.result_text = (
@@ -210,8 +248,16 @@ def reclaim_stale_video_link_tasks(session: Session) -> int:
         row.completed_at = now_utc()
         row.updated_at = now_utc()
         session.add(row)
+        acct = session.get(Account, row.account_id)
+        reclaimed.append((row.id, acct.username if acct else None))
     if rows:
         session.commit()
+    for task_id, username in reclaimed:
+        activity_log.record(
+            source="video_link", level="error", account=username,
+            ref=f"video_link:{task_id}",
+            message=f"video link task #{task_id} marked failed: worker stopped mid-task",
+        )
     return len(rows)
 
 
@@ -259,6 +305,11 @@ def run_video_link_task(row: VideoLinkTask) -> tuple[bool, str, Optional[str]]:
         session.add(account)
         session.commit()
 
+    activity_log.record(
+        source="video_link", level="info", account=username,
+        ref=f"video_link:{row.id}",
+        message=f"video link task started: {row.action_type} {row.video_url[:120]}",
+    )
     try:
         # Reuse an already-open profile or start the persistent account browser.
         # Keep the API's signed callback marker aligned with the browser owner's
@@ -356,6 +407,15 @@ def finalize_video_link_task(task_id: int, outcome: tuple[bool, str, Optional[st
         task.updated_at = now_utc()
         session.add(task)
         session.commit()
+        acct = session.get(Account, task.account_id)
+        username = acct.username if acct else None
+    activity_log.record(
+        source="video_link",
+        level="success" if ok else "error",
+        account=username,
+        ref=f"video_link:{task_id}",
+        message=f"video link task {'succeeded' if ok else 'failed'}: {message}",
+    )
 
 
 def tick() -> bool:
@@ -401,6 +461,7 @@ def tick() -> bool:
 def loop(poll_interval: float = 30.0) -> None:  # pragma: no cover - driven by tick() in tests
     log.info("scheduler loop starting, poll_interval=%ss", poll_interval)
     while True:
+        activity_log.heartbeat("scheduler", detail=f"poll={poll_interval}s")
         try:
             busy = tick()
         except Exception:

@@ -256,3 +256,83 @@ export const Fyp = {
   action: (sessionId: string, action: "pause" | "resume" | "stop") =>
     api.post<{ session: FYPSession; action: string; accepted: boolean }>(`/fyp/sessions/${sessionId}/${action}`).then(r => r.data),
 };
+
+// ---------- activity (Thought page) ----------------------------------------
+
+export interface ActivityEventItem {
+  id: number;
+  created_at: string;
+  source: string;
+  level: "info" | "success" | "warning" | "error" | string;
+  account: string | null;
+  ref: string | null;
+  message: string;
+}
+
+export interface ActivityService {
+  name: string;
+  status: "running" | "stale" | "down" | "unknown" | string;
+  last_seen: string | null;
+  age_seconds: number | null;
+  detail: string;
+}
+
+export interface ActivityStatus {
+  now: string;
+  services: ActivityService[];
+  current: {
+    uploads: Array<{
+      id: number;
+      account_id: number;
+      username: string | null;
+      title: string;
+      source_type: string;
+      attempts: number;
+      scheduled_for: string;
+      heartbeat_age_seconds: number | null;
+      stale: boolean;
+      updated_at: string;
+    }>;
+    video_link_tasks: Array<{
+      id: number;
+      account_id: number;
+      username: string;
+      status: string;
+      action_type: string;
+      scheduled_for: string;
+      attempts: number;
+      updated_at: string;
+    }>;
+    fyp_sessions: Array<{
+      id: string;
+      account_id: number;
+      username: string;
+      status: string;
+      started_at: string | null;
+      last_activity_at: string | null;
+      scrolls: number;
+      videos_encountered: number;
+      duration_seconds: number | null;
+      max_videos: number | null;
+      last_error: string | null;
+      heartbeat_age_seconds: number | null;
+    }>;
+    logins: Array<{ id: string; username: string; status: string; started_at: string }>;
+  };
+  queue: {
+    uploads_pending: number;
+    uploads_running: number;
+    next_upload_at: string | null;
+    video_link_active: number;
+    fyp_active: number;
+    failed_total: number;
+  };
+  last_success: ActivityEventItem | null;
+  recent_errors: ActivityEventItem[];
+}
+
+export const Activity = {
+  status: () => api.get<ActivityStatus>("/activity/status").then(r => r.data),
+  events: (params: { limit?: number; before_id?: number; source?: string; level?: string } = {}) =>
+    api.get<{ events: ActivityEventItem[] }>("/activity/events", { params }).then(r => r.data.events),
+};

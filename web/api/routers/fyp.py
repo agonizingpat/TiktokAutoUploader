@@ -11,6 +11,7 @@ from sqlmodel import Session, select
 
 from api.db import now_utc, get_session
 from api.models import Account, FYPConfig, FYPEvent, FYPSession
+from api.services import activity as activity_log
 from api.services.fyp import browser as fyp_browser
 from api.services.fyp import worker as fyp_worker
 from api.services.fyp.state import ACTIVE_STATUSES, TERMINAL_STATUSES
@@ -157,6 +158,8 @@ def create_session(body: SessionIn, db: Session = Depends(get_session)):
         last_activity_at=now_utc(),
     )
     db.add(session); db.commit(); db.refresh(session)
+    activity_log.record(source="fyp", level="info", account=account.username,
+                        ref=f"fyp:{session.id}", message=f"FYP session queued (target {target})")
     fyp_worker.reconcile_once()
     return {"session": _session_read(session, account), "execution_started": True, "idempotent_replay": False}
 
@@ -186,7 +189,10 @@ def create_sessions_bulk(body: dict, db: Session = Depends(get_session)):
         session = FYPSession(id=__import__("secrets").token_hex(16), account_id=account.id, config_id=config.id if config else None, status="queued", target_url=target, idempotency_key=key, last_activity_at=now_utc())
         db.add(session); db.commit(); db.refresh(session)
         created.append(_session_read(session, account))
-    if created: fyp_worker.reconcile_once()
+    if created:
+        activity_log.record(source="fyp", level="info",
+                            message=f"{len(created)} FYP session(s) queued in bulk")
+        fyp_worker.reconcile_once()
     return {"created": created, "existing": existing, "failed": failed}
 
 
@@ -197,4 +203,7 @@ def session_action(session_id: str, action: Literal["pause", "resume", "stop"], 
     if session.status in TERMINAL_STATUSES: raise HTTPException(409, f"session is {session.status}")
     ok = fyp_worker.request_action(session_id, action)
     if not ok: raise HTTPException(409, "session is not controlled by the worker")
-    return {"session": _session_read(session, db.get(Account, session.account_id)), "action": action, "accepted": True}
+    acct = db.get(Account, session.account_id)
+    activity_log.record(source="fyp", level="info", account=acct.username if acct else None,
+                        ref=f"fyp:{session_id}", message=f"FYP session {action} requested")
+    return {"session": _session_read(session, acct), "action": action, "accepted": True}

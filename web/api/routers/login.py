@@ -38,6 +38,7 @@ from starlette.concurrency import run_in_threadpool
 
 from api.db import get_session, now_utc
 from api.models import Account, LoginSession
+from api.services import activity as activity_log
 from api.schemas import (
     LoginBrowserCompleteRequest,
     LoginBrowserStartRequest,
@@ -105,6 +106,8 @@ def _fail(session: Session, row: LoginSession, error: str) -> None:
     row.completed_at = now_utc()
     session.add(row)
     session.commit()
+    activity_log.record(source="login", level="error", account=row.username,
+                        ref=f"login:{row.id}", message=f"browser login failed: {error}")
 
 
 @router.get("/vnc-auth", status_code=status.HTTP_204_NO_CONTENT, include_in_schema=False)
@@ -172,6 +175,8 @@ def start_browser_login(
     row.status = "active"
     session.add(row)
     session.commit()
+    activity_log.record(source="login", level="info", account=row.username,
+                        ref=f"login:{sid}", message="browser login started (waiting for TikTok sign-in)")
     return LoginBrowserStartResponse(session_id=sid, vnc_url=vnc_url)
 
 
@@ -301,6 +306,8 @@ def complete_browser_login(
     session.add(row)
     session.commit()
     session.refresh(row)
+    activity_log.record(source="login", level="success", account=row.username,
+                        ref=f"login:{session_id}", message="browser login completed; session saved")
     # Best-effort teardown of the browser on the control container.
     novnc_client.stop_browser(session_id)
     return row
@@ -317,4 +324,6 @@ def cancel_browser_login(session_id: str, session: Session = Depends(get_session
     row.completed_at = now_utc()
     session.add(row)
     session.commit()
+    activity_log.record(source="login", level="info", account=row.username,
+                        ref=f"login:{session_id}", message="browser login cancelled/expired")
     novnc_client.stop_browser(session_id)

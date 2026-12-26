@@ -69,6 +69,7 @@ def init_db() -> None:
     """Create tables if they don't exist. Idempotent."""
     # Import models so SQLModel.metadata sees them.
     from api import models  # noqa: F401
+    from api import models_activity  # noqa: F401
     from api import models_video_link_tasks  # noqa: F401
 
     SQLModel.metadata.create_all(engine)

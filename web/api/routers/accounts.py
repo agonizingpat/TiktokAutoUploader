@@ -21,7 +21,7 @@ from api.models_video_link_tasks import VideoLinkTask
 from api.schemas import (
     AccountCreate, AccountRead, AccountUpdate, AccountVpnUpdate, BrowserProfileCookieSyncRequest, SessionCheckResponse,
 )
-from api.services import account_store, novnc_client, vpn_manager_client, zip_cookie_importer
+from api.services import account_store, activity as activity_log, novnc_client, vpn_manager_client, zip_cookie_importer
 from api.routers.login import profile_callback_token
 from autotok import Client
 from autotok.accounts import Account as SavedAccount
@@ -440,6 +440,8 @@ def open_account_browser_profile(account_id: int, session: Session = Depends(get
         vpn_manager_client.build_vnc_url(acct.id, result["session_id"])
         if getattr(acct, "vpn_config_id", None) else novnc_client.build_vnc_url(result["session_id"])
     )
+    activity_log.record(source="browser", level="info", account=acct.username,
+                        message="persistent browser profile opened")
     return result
 
 
@@ -525,6 +527,8 @@ def close_account_browser_profile(account_id: int, session: Session = Depends(ge
             acct.browser_session_id = None
             session.add(acct)
             session.commit()
+        activity_log.record(source="browser", level="info", account=acct.username,
+                            message="persistent browser profile close requested")
         return result
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Could not close account browser: {exc}") from None

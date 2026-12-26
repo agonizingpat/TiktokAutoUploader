@@ -18,6 +18,7 @@ from sqlmodel import Session, select
 import api.db as _api_db
 from api.db import now_utc
 from api.models import Account, FYPConfig, FYPSession
+from api.services import activity as activity_log
 from api.services.fyp import browser as fyp_browser
 from api.services.fyp.providers import get_vpn_provider
 from api.services.fyp.state import ACTIVE_STATUSES, TERMINAL_STATUSES, transition
@@ -53,11 +54,24 @@ def _control(session_id: str) -> _SessionControl:
         return control
 
 
-def _event(db: Session, session_id: str, event_type: str, message: str = "") -> None:
+def _event(db: Session, session_id: str, event_type: str, message: str = "", level: str = "info") -> None:
     from api.models import FYPEvent
 
     db.add(FYPEvent(session_id=session_id, event_type=event_type, message=message[:1000]))
     db.commit()
+    # Mirror into the operational activity feed (best-effort, never raises).
+    try:
+        fyp_session = db.get(FYPSession, session_id)
+        username = None
+        if fyp_session is not None:
+            acct = db.get(Account, fyp_session.account_id)
+            username = acct.username if acct else None
+        activity_log.record(
+            source="fyp", level=level, account=username, ref=f"fyp:{session_id}",
+            message=f"{event_type}: {message}".rstrip(": ")[:500] or event_type,
+        )
+    except Exception:
+        log.debug("could not mirror FYP event to activity feed", exc_info=True)
 
 
 def _transition(db: Session, session: FYPSession, target: str, message: str = "") -> None:
@@ -65,7 +79,8 @@ def _transition(db: Session, session: FYPSession, target: str, message: str = ""
     transition(session, target)
     session.updated_at = now_utc()
     if target in {"paused", "recovering", "failed", "blocked", "stopped", "completed"} or old != target:
-        _event(db, session.id, "state", f"{old} -> {target}" + (f": {message}" if message else ""))
+        level = "error" if target in {"failed", "blocked"} else "success" if target == "completed" else "info"
+        _event(db, session.id, "state", f"{old} -> {target}" + (f": {message}" if message else ""), level=level)
     db.add(session)
     db.commit()
 
@@ -324,6 +339,7 @@ def request_action(session_id: str, action: str) -> bool:
 def loop() -> None:  # pragma: no cover - service entrypoint
     log.info("FYP worker starting")
     while not _stop_event.is_set():
+        activity_log.heartbeat("fyp-worker")
         try:
             reconcile_once()
         except Exception:

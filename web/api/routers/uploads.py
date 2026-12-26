@@ -20,6 +20,7 @@ from sqlmodel import Session, select
 
 from api.db import get_session, now_utc
 from api.models import Account
+from api.services import activity as activity_log
 from api.schemas import UploadLibraryRequest, UploadOptions, UploadResponse, UploadYouTubeRequest
 from api.services import tiktok_adapter, youtube
 from api.services import videos as library
@@ -44,6 +45,20 @@ def _touch_last_used(session: Session, acct: Account) -> None:
     session.commit()
 
 
+def _record_upload(username: str, title: str, outcome, started: bool = False) -> None:
+    if started:
+        activity_log.record(source="upload", level="info", account=username,
+                            message=f"upload started: {title}")
+        return
+    activity_log.record(
+        source="upload",
+        level="success" if outcome.ok else "error",
+        account=username,
+        message=(f"upload published: {title}" + (f" (video id {outcome.video_id})" if outcome.video_id else ""))
+        if outcome.ok else f"upload failed: {outcome.message} ({title})",
+    )
+
+
 @router.post("/file", response_model=UploadResponse)
 def upload_file(
     username: str = Form(...),
@@ -62,6 +77,7 @@ def upload_file(
     if suffix not in ALLOWED_SUFFIXES:
         raise HTTPException(status_code=415, detail=f"unsupported file type '{suffix}'")
     fd, tmp_path = tempfile.mkstemp(suffix=suffix)
+    _record_upload(username, title, None, started=True)
     try:
         with os.fdopen(fd, "wb") as out:
             shutil.copyfileobj(video.file, out, length=1024 * 1024)
@@ -74,6 +90,7 @@ def upload_file(
 
     if outcome.ok:
         _touch_last_used(session, acct)
+    _record_upload(username, title, outcome)
     return UploadResponse(ok=outcome.ok, message=outcome.message, video_id=outcome.video_id, uncertain=outcome.uncertain)
 
 
@@ -83,15 +100,19 @@ def upload_youtube(
     session: Session = Depends(get_session),
 ):
     acct = _require_account(session, payload.username)
+    _record_upload(payload.username, payload.title, None, started=True)
     try:
         video_path = youtube.download(payload.youtube_url)
     except Exception as e:
+        activity_log.record(source="upload", level="error", account=payload.username,
+                            message=f"upload failed: YouTube download failed ({payload.title})")
         return UploadResponse(ok=False, message=f"YouTube download failed: {e}")
     outcome = tiktok_adapter.upload_from_options(
         payload.username, video_path, payload.title, payload.options.model_dump()
     )
     if outcome.ok:
         _touch_last_used(session, acct)
+    _record_upload(payload.username, payload.title, outcome)
     return UploadResponse(ok=outcome.ok, message=outcome.message, video_id=outcome.video_id, uncertain=outcome.uncertain)
 
 
@@ -105,9 +126,11 @@ def upload_library(
         path = library.resolve(payload.name)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    _record_upload(payload.username, payload.title, None, started=True)
     outcome = tiktok_adapter.upload_from_options(
         payload.username, str(path), payload.title, payload.options.model_dump()
     )
     if outcome.ok:
         _touch_last_used(session, acct)
+    _record_upload(payload.username, payload.title, outcome)
     return UploadResponse(ok=outcome.ok, message=outcome.message, video_id=outcome.video_id, uncertain=outcome.uncertain)
