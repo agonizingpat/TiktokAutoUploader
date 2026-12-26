@@ -1,0 +1,12 @@
+[Unit]
+Description=Check for AutoTok deployments every 3 minutes
+
+[Timer]
+OnBootSec=3min
+# 3 minutes after the previous check finished, so runs never pile up.
+OnUnitInactiveSec=3min
+AccuracySec=15s
+Unit=autotok-deploy.service
+
+[Install]
+WantedBy=timers.target
