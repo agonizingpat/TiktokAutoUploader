@@ -76,6 +76,16 @@ def test_events_pagination(engine, client):
     assert [e["message"] for e in r2.json()["events"]] == ["e1", "e2"]
 
 
+def test_record_sanitizes_proxy_credentials(engine, client):
+    activity_log.record(
+        source="upload", level="error", account="alice",
+        message="upload failed via http://user:s3cret@proxy.example:8000: timeout",
+    )
+    events = client.get("/api/activity/events").json()["events"]
+    assert "s3cret" not in events[0]["message"]
+    assert "***@proxy.example" in events[0]["message"]
+
+
 def test_status_shape_and_services(engine, client):
     r = client.get("/api/activity/status")
     assert r.status_code == 200
@@ -151,3 +161,18 @@ def test_schedule_create_records_event(client, engine):
     assert r.status_code == 201, r.text
     events = client.get("/api/activity/events", params={"source": "schedule"}).json()["events"]
     assert any("sched test" in e["message"] for e in events)
+
+
+def test_video_link_bulk_records_per_account(engine, client):
+    for name in ("alice", "bob"):
+        _account(engine, name)
+    when = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    r = client.post("/api/video-link-tasks/bulk", json={"tasks": [
+        {"account_id": 1, "video_url": "https://www.tiktok.com/@creator/video/123456789", "scheduled_for": when},
+        {"account_id": 2, "video_url": "https://www.tiktok.com/@creator/video/987654321", "scheduled_for": when},
+    ]})
+    assert r.status_code == 201, r.text
+    events = client.get("/api/activity/events", params={"source": "video_link"}).json()["events"]
+    accounts = {e["account"] for e in events}
+    assert {"alice", "bob"} <= accounts
+    assert all(e["ref"].startswith("video_link:") for e in events)

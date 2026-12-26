@@ -8,6 +8,7 @@ session tokens or proxy URLs (which can embed passwords).
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from typing import Optional
@@ -37,6 +38,16 @@ _pruned_at = 0.0
 _prune_lock = threading.Lock()
 
 
+# Defense in depth: upstream error strings (httpx, autotok, the browser
+# owner) can embed proxy URLs of the form scheme://user:pass@host. Strip the
+# userinfo before anything reaches the feed.
+_URL_USERINFO = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@")
+
+
+def _sanitize(text: str) -> str:
+    return _URL_USERINFO.sub(r"\1***@", text or "")
+
+
 def record(
     *,
     source: str,
@@ -57,7 +68,7 @@ def record(
                 level=level,
                 account=(account or "")[:128] or None,
                 ref=(ref or "")[:64] or None,
-                message=(message or "")[:500],
+                message=_sanitize(message)[:500],
             ))
             s.commit()
     except Exception:

@@ -564,6 +564,8 @@ def create_account(payload: AccountCreate, session: Session = Depends(get_sessio
     session.add(acct)
     session.commit()
     session.refresh(acct)
+    activity_log.record(source="system", level="info", account=acct.username,
+                        message="account added to dashboard")
     return to_read(acct)
 
 
@@ -603,11 +605,19 @@ def check_account_session(account_id: int, session: Session = Depends(get_sessio
         except NotLoggedInError:
             valid = False
         except AutotokError as e:
+            activity_log.record(source="login", level="warning", account=acct.username,
+                                message=f"session check could not reach TikTok: {e}")
             raise HTTPException(status_code=502, detail=str(e)) from None
     acct.has_valid_session = valid
     acct.updated_at = now_utc()
     session.add(acct)
     session.commit()
+    activity_log.record(
+        source="login",
+        level="success" if valid else "warning",
+        account=acct.username,
+        message="session check: valid" if valid else "session check: TikTok session is no longer valid",
+    )
     return SessionCheckResponse(valid=valid)
 
 
@@ -657,6 +667,8 @@ def delete_account(account_id: int, session: Session = Depends(get_session)):
     except Exception:
         pass  # account deletion must not be blocked by a stopped browser service
     account_store.delete(username)
+    activity_log.record(source="system", level="warning", account=username,
+                        message="account deleted from dashboard and session store")
 
 
 @router.post("/import-from-disk", response_model=List[AccountRead])
@@ -678,4 +690,7 @@ def import_from_disk(session: Session = Depends(get_session)):
     session.commit()
     for a in imported:
         session.refresh(a)
+    if imported:
+        activity_log.record(source="system", level="info",
+                            message=f"{len(imported)} account(s) imported from disk")
     return [to_read(a) for a in imported]

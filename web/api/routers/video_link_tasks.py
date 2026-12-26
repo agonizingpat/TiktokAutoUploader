@@ -138,10 +138,12 @@ def create_tasks_bulk(payload: TaskBulkCreate, session: Session = Depends(get_se
     session.commit()
     for row in rows:
         session.refresh(row)
-    activity_log.record(
-        source="video_link", level="info",
-        message=f"{len(rows)} video link task(s) scheduled in bulk",
-    )
+        acct = accounts[row.account_id]
+        activity_log.record(
+            source="video_link", level="info", account=acct.username,
+            ref=f"video_link:{row.id}",
+            message=f"video link task scheduled: {row.action_type} {row.video_url[:120]}",
+        )
     return [serialize(row, accounts[row.account_id]) for row in rows]
 
 
