@@ -30,7 +30,11 @@ COPY tools/patch_playwright_cft_mirror.py /tmp/patch_playwright_cft_mirror.py
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && update-ca-certificates && rm -rf /var/lib/apt/lists/*
 RUN pip install "/app[youtube]" \
     && python /tmp/patch_playwright_cft_mirror.py \
-    && NODE_OPTIONS=--use-openssl-ca python -m playwright install --with-deps chromium
+    && for i in 1 2 3; do \
+         NODE_OPTIONS=--use-openssl-ca python -m playwright install --with-deps chromium \
+         && break \
+         || { [ "$i" = 3 ] && exit 1; echo "playwright install failed (attempt $i/3), retrying..."; sleep 15; }; \
+       done
 
 ENV PYTHONPATH=/app
 
