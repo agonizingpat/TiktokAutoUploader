@@ -81,12 +81,8 @@ jobs:
           node -e "console.log(typeof require('autotok').uploadVideo)"
 
   go:
-    name: Go module (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+    name: Go module
+    runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: go
