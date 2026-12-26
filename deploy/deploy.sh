@@ -71,7 +71,7 @@ main() {
   url="$(git_u remote get-url "$REMOTE" 2>/dev/null)" || fail "Git remote '$REMOTE' does not exist in $REPO_DIR"
   [[ "$url" == *"${GITHUB_REPO}"* || "$url" == *"${GITHUB_REPO}.git"* ]] \
     || fail "Remote '$REMOTE' points to '$url', not $GITHUB_REPO. Not deploying."
-  git_u fetch --quiet "$REMOTE" "$BRANCH" || fail "git fetch $REMOTE $BRANCH failed"
+  git_u fetch --quiet "$REMOTE" "refs/heads/$BRANCH:refs/remotes/$REMOTE/$BRANCH" || fail "git fetch $REMOTE $BRANCH failed"
 
   CURRENT="$(git_u rev-parse HEAD)"
   TARGET="$(git_u rev-parse "refs/remotes/$REMOTE/$BRANCH")"

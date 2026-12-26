@@ -57,7 +57,7 @@ docker compose version            # must print v2.x
 git remote get-url fork           # must contain agonizingpat/TiktokAutoUploader
 git branch --show-current         # must print: main
 git status --short --untracked-files=no   # must print nothing
-git fetch fork main
+git fetch fork refs/heads/main:refs/remotes/fork/main
 git merge-base --is-ancestor HEAD fork/main && echo "OK: can fast-forward"
 git log --oneline HEAD..fork/main # the commits the first deployment will apply
 ```
