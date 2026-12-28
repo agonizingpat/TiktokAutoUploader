@@ -105,6 +105,21 @@ def _worker_failure_reason(container) -> str:
     return ""
 
 
+# Worst-case healthy startup: 90s WireGuard/exit-IP probe + 15s DNS readiness + Chromium.
+STARTUP_GRACE_SECONDS = 120
+
+
+def _container_age(container, now: float | None = None) -> float | None:
+    """Seconds since the worker container started, or None if Docker did not say."""
+    from datetime import datetime, timezone
+    started = str(((container.attrs or {}).get("State") or {}).get("StartedAt") or "")
+    try:
+        ts = datetime.strptime(started[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return None
+    return (now if now is not None else time.time()) - ts
+
+
 def _config_info(config_path: Path) -> dict:
     import base64, binascii
     text = config_path.read_text(encoding="utf-8")
@@ -502,7 +517,16 @@ def profiles(authorization: str | None = Header(default=None)):
                     try: container.remove(force=True)
                     except Exception: pass
                     _cleanup_stage(client, account_id)
-            except Exception as exc: item["error"] = f"worker unavailable: {type(exc).__name__}"
+            except Exception as exc:
+                age = _container_age(container)
+                if age is not None and age < STARTUP_GRACE_SECONDS:
+                    # Still bootstrapping (handshake → firewall → exit-IP/DNS probe → Chromium):
+                    # its control port is not up yet, which is normal, not an error.
+                    item.update({"status": "starting", "vpn_status": "connecting", "error": None})
+                else:
+                    reason = _worker_failure_reason(container)
+                    item["error"] = (f"worker unavailable: {type(exc).__name__}"
+                                     + (f" - reason: {reason}" if reason else ""))
         result.append(item)
     return {"profiles": result}
 

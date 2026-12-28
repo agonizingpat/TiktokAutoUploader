@@ -80,7 +80,7 @@ function ProxyCell({ account }: { account: Account }) {
 export default function AccountsPage() {
   const qc = useQueryClient();
   const { data, isLoading } = useQuery({ queryKey: ["accounts"], queryFn: Accounts.list,
-    refetchInterval: q => (q.state.data ?? []).some(x => isVerifying(x)) ? 3000 : false,
+    refetchInterval: q => (q.state.data ?? []).some(x => isVerifying(x) || x.vpn_status === "connecting") ? 3000 : 60000,
   });
   const { data: browserData } = useQuery({
     queryKey: ["browser-profiles"], queryFn: Accounts.browserProfiles, refetchInterval: 3000,
@@ -270,12 +270,14 @@ export default function AccountsPage() {
     onError: (e, id) => setCheckNote(n => ({ ...n, [id]: errorMessage(e) })),
   });
 
+  const [checkBatch, setCheckBatch] = useState<number[]>([]);
   const checkAllMut = useMutation({
     mutationFn: () => Accounts.verifyAll(),
     onSuccess: r => {
       setImportNote(`Checking ${r.queued} profile(s) in their own browsers, one at a time`
         + (r.no_session ? ` · ${r.no_session} have no saved session (manual login required)` : "")
         + (r.already_running ? ` · ${r.already_running} already being checked` : ""));
+      setCheckBatch(r.account_ids ?? []);
       qc.invalidateQueries({ queryKey: ["accounts"] });
     },
     onError: e => setImportNote(errorMessage(e)),
@@ -361,6 +363,7 @@ export default function AccountsPage() {
           >
             {importMut.isPending ? "Scanning…" : "Scan saved sessions"}
           </button>
+          {checkBatch.length > 0 && <CheckProgress ids={checkBatch} accounts={data ?? []} />}
           <button className="btn-secondary" onClick={() => checkAllMut.mutate()} disabled={checkAllMut.isPending}>
             <ShieldCheck size={16} />
             {checkAllMut.isPending ? "Starting…" : "Check all logins"}
@@ -562,11 +565,41 @@ function VpnInfo({ account, onCheck, checking }: { account: VpnAccount; onCheck:
   return (
     <div className="text-xs mt-1 space-y-0.5">
       <div className="text-slate-600">
-        VPN {account.vpn_status || "not started"}
-        {account.vpn_ip && <> · exit IP <span className="font-mono">{account.vpn_ip}</span></>}{" "}
+        {account.vpn_status === "connecting"
+          ? <span className="text-sky-700">VPN connecting… (can take up to ~90s)</span>
+          : <>VPN {account.vpn_status || "not started"}</>}
+        {account.vpn_ip && account.vpn_status !== "connecting" && <> · exit IP <span className="font-mono">{account.vpn_ip}</span></>}
+        {account.vpn_checked_at && <span className={ageMinutes(account.vpn_checked_at) > 5 ? "text-amber-700" : "text-slate-400"}> · checked {timeAgo(account.vpn_checked_at)}{ageMinutes(account.vpn_checked_at) > 5 ? " (may be stale)" : ""}</span>}{" "}
         <button className="text-brand-600 font-medium" onClick={onCheck} disabled={checking}>{checking ? "checking…" : "check IP"}</button>
       </div>
-      {account.vpn_error && <div className="text-red-600">{account.vpn_error}</div>}
+      {account.vpn_error && account.vpn_status !== "connecting" && <div className="text-red-600">{account.vpn_error}</div>}
     </div>
+  );
+}
+
+// Server times are UTC; SQLite returns them without a zone suffix.
+function ageMinutes(iso: string) {
+  const t = new Date(/[zZ]|[+-]\d\d:?\d\d$/.test(iso) ? iso : iso + "Z").getTime();
+  return Math.max(0, (Date.now() - t) / 60000);
+}
+
+function timeAgo(iso: string) {
+  const m = Math.floor(ageMinutes(iso));
+  if (m < 1) return "just now";
+  if (m < 60) return m + " min ago";
+  return Math.floor(m / 60) + " h ago";
+}
+
+function CheckProgress({ ids, accounts }: { ids: number[]; accounts: VpnAccount[] }) {
+  const rows = accounts.filter(a => ids.includes(a.id));
+  const done = rows.filter(a => !isVerifying(a)).length;
+  const current = rows.find(a => a.login_status === "verifying");
+  if (!rows.length) return null;
+  return (
+    <span className="text-sm text-slate-600 self-center">
+      {done < rows.length
+        ? <>Checking logins: {done} of {rows.length} done{current ? <> · now <b>{current.username}</b></> : null}</>
+        : <>Login check finished: {rows.length} of {rows.length}</>}
+    </span>
   );
 }

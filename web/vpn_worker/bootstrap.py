@@ -4,7 +4,7 @@ This runs as PID 1's preflight before Xvfb/Chromium starts. The container has
 its own network namespace; firewall policy is installed before browser startup.
 """
 from __future__ import annotations
-import ipaddress, json, os, re, subprocess, sys, time, urllib.request
+import ipaddress, json, os, re, socket, subprocess, sys, time, urllib.request
 from pathlib import Path
 
 CONFIG = Path(os.environ.get("AUTOTOK_VPN_CONFIG_PATH", "/vpn/wg.conf"))
@@ -165,6 +165,32 @@ def firewall(info: dict) -> bool:
             except Exception: pass
     return ipv6_route_ready
 
+def wait_for_dns(host: str = "www.tiktok.com", url: str = "https://www.tiktok.com/robots.txt",
+                 budget: float = 15.0, sleep=time.sleep, resolve=socket.getaddrinfo, fetch=None) -> tuple[bool, str]:
+    """Wait until the tunnel resolver answers and HTTPS works, before Chromium starts.
+
+    Right after the handshake Proton's resolver can briefly fail, which made the
+    browser open on ERR_NAME_NOT_RESOLVED. Retries with backoff for ~budget seconds.
+    """
+    if fetch is None:
+        def fetch(u):
+            with urllib.request.urlopen(urllib.request.Request(u, method="HEAD"), timeout=5) as r:
+                return r.status
+    deadline = time.monotonic() + budget
+    delay, last = 0.5, ""
+    while True:
+        try:
+            resolve(host, 443)
+            fetch(url)
+            return True, ""
+        except Exception as exc:
+            last = f"{type(exc).__name__}: {str(exc)[:120]}"
+        if time.monotonic() + delay > deadline:
+            return False, last
+        sleep(delay)
+        delay = min(delay * 2, 4.0)
+
+
 def main() -> int:
     info = parse_config(CONFIG.read_text(encoding="utf-8"))
     ipv6_route_ready = firewall(info)
@@ -201,7 +227,11 @@ def main() -> int:
             # The only IPv6 route is still wg0; the OUTPUT firewall has no
             # physical-interface exception, so a failed probe cannot leak.
             pass
-    state = {"status": "connected", "ipv4": ipv4, "ipv6": ipv6,
+    dns_ready, dns_error = wait_for_dns()
+    if not dns_ready:
+        # Not fatal (the kill switch still holds); the reason is recorded for the UI.
+        print(f"VPN worker DNS not ready after 15s: {dns_error}", file=sys.stderr)
+    state = {"status": "connected", "ipv4": ipv4, "ipv6": ipv6, "dns_ready": dns_ready,
              "ipv6_mode": ipv6_mode, "endpoint": f"{info['endpoint_ip']}:{info['endpoint_port']}",
              "dns": info["dns"], "handshake_epoch": handshake,
              "kill_switch": "active", "namespace_isolation": "container-network-namespace"}

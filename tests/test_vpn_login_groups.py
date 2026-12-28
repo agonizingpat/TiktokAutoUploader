@@ -187,3 +187,70 @@ def test_video_task_skipped_like_is_a_failure(engine, monkeypatch):
     msgs = _events(engine)
     assert any("exit IP 198.51.100.4" in m for m in msgs)
     assert any("like step: skipped" in m for m in msgs)
+
+
+def test_wait_for_dns_retries_until_resolver_ready():
+    from vpn_worker.bootstrap import wait_for_dns
+    calls = {"n": 0}
+
+    def resolve(host, port):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise OSError("Name or service not known")
+
+    ok, err = wait_for_dns(resolve=resolve, fetch=lambda u: 200, sleep=lambda s: None, budget=15)
+    assert ok and err == "" and calls["n"] == 3
+
+
+def test_wait_for_dns_gives_up_with_reason():
+    import time as _time
+    from vpn_worker.bootstrap import wait_for_dns
+
+    def resolve(host, port):
+        raise OSError("ERR_NAME_NOT_RESOLVED")
+
+    start = _time.monotonic()
+    ok, err = wait_for_dns(resolve=resolve, fetch=lambda u: 200, sleep=_time.sleep, budget=1.0)
+    assert not ok and "ERR_NAME_NOT_RESOLVED" in err and _time.monotonic() - start < 3
+
+
+def test_manager_startup_grace_age():
+    pytest.importorskip("docker")
+    pytest.importorskip("websockets")
+    from datetime import datetime, timezone
+    from vpn_manager.app import STARTUP_GRACE_SECONDS, _container_age
+    c = SimpleNamespace(attrs={"State": {"StartedAt": "2026-12-28T12:00:00.123456789Z"}})
+    now = datetime(2026, 12, 28, 12, 1, 0, tzinfo=timezone.utc).timestamp()
+    assert _container_age(c, now) == 60 and 60 < STARTUP_GRACE_SECONDS
+    assert _container_age(SimpleNamespace(attrs={}), now) is None
+
+
+def test_run_all_continues_after_a_crash(engine, monkeypatch):
+    from api.services import login_verifier as lv
+    seen = []
+
+    def fake(account_id):
+        seen.append(account_id)
+        if account_id == 1:
+            raise RuntimeError("boom")
+        return lv.LOGIN_VERIFIED
+
+    monkeypatch.setattr(lv, "verify_account", fake)
+    lv._run_all([1, 2, 3])
+    assert seen == [1, 2, 3]
+    msgs = _events(engine)
+    assert any("profile 3 of 3" in m for m in msgs) and any("continuing with the rest" in m for m in msgs)
+
+
+def test_vpn_state_refreshes_checked_time(engine):
+    from datetime import timedelta
+    from api.db import now_utc
+    from api.models import Account
+    from api.services import vpn_state
+    acct = _account(engine, vpn_config_id="d" * 32, vpn_status="connected", vpn_ip="203.0.113.7",
+                    vpn_checked_at=now_utc() - timedelta(minutes=10))
+    vpn_state.record([{"account_id": acct.id, "vpn_status": "connected", "vpn_ip": "203.0.113.7"}])
+    with Session(engine) as s:
+        row = s.get(Account, acct.id)
+        age = (now_utc().replace(tzinfo=None) - row.vpn_checked_at.replace(tzinfo=None)).total_seconds()
+        assert age < 30

@@ -291,9 +291,19 @@ def verify_account(account_id: int) -> str:
 
 
 def _run_all(ids: list[int]) -> None:
-    for account_id in ids:
+    total = len(ids)
+    for n, account_id in enumerate(ids, 1):
+        activity_log.record(source="login", level="info", message=f"login check: profile {n} of {total} (account id {account_id})")
         try:
             verify_account(account_id)
+        except Exception as exc:  # never let one profile stop the rest of the batch
+            log.warning("login verification crashed for account %s: %s", account_id, type(exc).__name__)
+            activity_log.record(source="login", level="error",
+                                message=f"login check: account id {account_id} crashed ({type(exc).__name__}); continuing with the rest")
+            try:
+                _save(account_id, VERIFICATION_UNAVAILABLE, f"the check crashed: {type(exc).__name__}")
+            except Exception:
+                pass
         finally:
             with _queue_lock:
                 _running.discard(account_id)

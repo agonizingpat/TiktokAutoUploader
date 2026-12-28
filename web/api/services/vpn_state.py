@@ -40,7 +40,10 @@ def record(profiles: list[dict]) -> None:
                     activity_log.record(source="browser", level="info", account=acct.username,
                                         message=f"VPN connected, exit IP {ip}")
                 new_ip = ip or acct.vpn_ip
-                if (acct.vpn_status, acct.vpn_ip, acct.vpn_error) == (status, new_ip, error):
+                prev = acct.vpn_checked_at
+                fresh = prev is not None and (
+                    now_utc().replace(tzinfo=None) - prev.replace(tzinfo=None)).total_seconds() < 60
+                if (acct.vpn_status, acct.vpn_ip, acct.vpn_error) == (status, new_ip, error) and fresh:
                     continue
                 acct.vpn_status = status
                 acct.vpn_ip = new_ip

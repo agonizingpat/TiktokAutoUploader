@@ -406,7 +406,8 @@ def verify_all_logins(session: Session = Depends(get_session)):
     session.commit()
     queued = login_verifier.schedule(ids) if ids else []
     return {"total": len(ids) + no_session, "queued": len(queued),
-            "already_running": len(ids) - len(queued), "no_session": no_session}
+            "already_running": len(ids) - len(queued), "no_session": no_session,
+            "account_ids": ids}
 
 
 @router.post("/{account_id}/vpn/new-usa", response_model=AccountRead)

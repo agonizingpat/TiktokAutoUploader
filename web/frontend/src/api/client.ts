@@ -169,7 +169,7 @@ export const Accounts = {
   openBrowserProfile: (id: number) => api.post<{ username: string; session_id: string; status: string; vnc_url: string }>(`/accounts/${id}/browser-profile/open`).then(r => r.data),
   closeBrowserProfile: (id: number) => api.delete(`/accounts/${id}/browser-profile`).then(r => r.data),
   verifyLogin: (id: number) => api.post<{ queued: boolean; login_status: string }>(`/accounts/${id}/verify-login`).then(r => r.data),
-  verifyAll: () => api.post<{ total: number; queued: number; already_running: number; no_session: number }>("/accounts/verify-all").then(r => r.data),
+  verifyAll: () => api.post<{ total: number; queued: number; already_running: number; no_session: number; account_ids: number[] }>("/accounts/verify-all").then(r => r.data),
   newUsaVpn: (id: number) => api.post<Account>(`/accounts/${id}/vpn/new-usa`).then(r => r.data),
   importZipPreview: (file: File) => {
     const fd = new FormData();
