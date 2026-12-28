@@ -85,7 +85,7 @@ async def _is_worker(container_id: str) -> dict:
 def _expected_binds(account_id: int, username: str, config_id: str) -> set[str]:
     root = DATA_ROOT
     return {
-        f"{root}/vpn_configs/{config_id}.conf:/vpn/wg.conf:ro",
+        f"{root}/vpn_worker_mounts/{account_id}/wg.conf:/vpn/wg.conf:ro",
         f"{root}/vpn_worker_mounts/{account_id}/account.json:/data/autotok/accounts/{username}.json:ro",
         f"{root}/vpn_worker_mounts/{account_id}/resolv.conf:/etc/resolv.conf:ro",
         f"{root}/browser_profiles/{username}:/data/autotok/browser_profiles/{username}:rw",
@@ -134,7 +134,13 @@ def _validate_worker_inspect(data: dict) -> None:
             or host.get("Ulimits") or host.get("GroupAdd") or host.get("StorageOpt")
             or host.get("CgroupParent") or host.get("Runtime") not in (None, "", "runc")):
         raise ValueError("additional device, kernel, or runtime settings are forbidden")
-    if host.get("RestartPolicy", {}).get("Name") != "unless-stopped":
+    restart_policy = host.get("RestartPolicy", {})
+    rp_name = restart_policy.get("Name")
+    rp_retries = int(restart_policy.get("MaximumRetryCount") or 0)
+    if rp_name == "on-failure":
+        if rp_retries < 1 or rp_retries > 2:
+            raise ValueError("worker restart policy is invalid")
+    elif rp_name != "unless-stopped":
         raise ValueError("worker restart policy is invalid")
     if host.get("NetworkMode") in ("host", "none", "container") or not host.get("NetworkMode"):
         raise ValueError("worker must use the AutoTok default bridge network")

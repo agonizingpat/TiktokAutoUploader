@@ -83,6 +83,7 @@ def _cleanup_stage(client, account_id: int) -> None:
         stage = Path(f"/data/autotok/vpn_worker_mounts/{account_id}/account.json")
         stage.unlink(missing_ok=True)
         (stage.parent / "resolv.conf").unlink(missing_ok=True)
+        (stage.parent / "wg.conf").unlink(missing_ok=True)
         stage.parent.rmdir()
     except Exception:
         pass
@@ -227,6 +228,14 @@ def open_profile(body: StartBody, authorization: str | None = Header(default=Non
     # outside the worker namespace. Pin a single Proton resolver directly.
     resolver_file.write_text(f"nameserver {info['dns']}\noptions timeout:2 attempts:1\n", encoding="ascii")
     os.chmod(resolver_file, 0o444); os.chown(resolver_file, 10001, 10001)
+    # The worker's bootstrap runs as root WITHOUT CAP_DAC_OVERRIDE, so it cannot
+    # read the 0600 pool config directly. Stage a root-owned copy next to the
+    # account snapshot; the 0700 staging dir keeps it unreachable to the browser uid.
+    wg_file = stage_file.parent / "wg.conf"
+    if wg_file.is_symlink():
+        raise HTTPException(400, "unsafe worker staging path")
+    wg_file.write_text(config_file.read_text(encoding="utf-8"), encoding="utf-8")
+    os.chmod(wg_file, 0o400)
     for root, dirs, files in os.walk(profile_dir, followlinks=False):
         os.chown(root, 10001, 10001, follow_symlinks=False)
         os.chmod(root, 0o700)
@@ -281,7 +290,7 @@ def open_profile(body: StartBody, authorization: str | None = Header(default=Non
         if container is None:
             try:
                 mounts = {
-                    str(config_host): {"bind": "/vpn/wg.conf", "mode": "ro"},
+                    str(stage_host.parent / "wg.conf"): {"bind": "/vpn/wg.conf", "mode": "ro"},
                     str(stage_host): {"bind": account_rel, "mode": "ro"},
                     str(resolver_host): {"bind": "/etc/resolv.conf", "mode": "ro"},
                     str(profile_host): {"bind": profile_rel, "mode": "rw"},
