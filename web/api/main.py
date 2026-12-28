@@ -14,8 +14,8 @@ from fastapi.responses import JSONResponse
 
 import autotok
 from api.db import init_db
-from api.routers import accounts, activity, fyp, login, proxy, schedules, uploads, vpn, videos, video_link_tasks
-from api.security import allowed_hosts, hostname
+from api.routers import account_groups, accounts, activity, fyp, login, proxy, schedules, uploads, vpn, videos, video_link_tasks
+from api.security import host_allowed, hostname
 from api.services.fyp import worker as fyp_worker
 from autotok import settings
 
@@ -53,7 +53,7 @@ def create_app() -> FastAPI:
 
     @app.middleware("http")
     async def _require_known_host(request: Request, call_next):
-        if hostname(request.headers.get("host", "")) not in allowed_hosts():
+        if not host_allowed(hostname(request.headers.get("host", ""))):
             return JSONResponse(
                 {"detail": "unknown Host header; add it to AUTOTOK_ALLOWED_HOSTS if you use this name"},
                 status_code=403,
@@ -78,6 +78,9 @@ def create_app() -> FastAPI:
         for d in (settings.accounts_dir(), settings.videos_dir()):
             os.makedirs(d, exist_ok=True)
         init_db()
+        if not os.getenv("PYTEST_CURRENT_TEST"):
+            from api.services import login_verifier as _login_verifier
+            _login_verifier.reset_stale()
         if os.getenv("AUTOTOK_FYP_WORKER", "1") != "0" and not os.getenv("PYTEST_CURRENT_TEST"):
             fyp_worker.start_worker()
 
@@ -86,6 +89,7 @@ def create_app() -> FastAPI:
         return {"status": "ok"}
 
     app.include_router(accounts.router)
+    app.include_router(account_groups.router)
     app.include_router(videos.router)
     app.include_router(uploads.router)
     app.include_router(schedules.router)

@@ -26,6 +26,21 @@ class Account(SQLModel, table=True):
     browser_session_id: Optional[str] = Field(default=None, max_length=32)
     # Proton WireGuard config assigned to this browser profile; publishing never uses it.
     vpn_config_id: Optional[str] = Field(default=None, max_length=32)
+    # Last state the VPN manager reported for this profile's worker (exit IP proves Proton egress).
+    vpn_ip: str = Field(default="", max_length=64)
+    vpn_status: str = Field(default="", max_length=20)
+    vpn_error: str = Field(default="", max_length=500)
+    vpn_checked_at: Optional[datetime] = Field(default=None)
+    # Real-browser login verification (ZIP import / re-verify). Empty = never checked.
+    login_status: str = Field(default="", max_length=40)
+    login_detail: str = Field(default="", max_length=500)
+    login_identity: str = Field(default="", max_length=128)
+    login_checked_at: Optional[datetime] = Field(default=None)
+    # TikTok user id the imported sessionid belongs to (from multi_sids), if provable.
+    expected_uid: str = Field(default="", max_length=32)
+    # sha256(sessionid) of the imported session; used to refuse duplicate imports.
+    session_fingerprint: str = Field(default="", max_length=64, index=True)
+    import_source: str = Field(default="", max_length=300)
     created_at: datetime = Field(default_factory=now_utc)
     updated_at: datetime = Field(default_factory=now_utc)
     last_used_at: Optional[datetime] = Field(default=None)

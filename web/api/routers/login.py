@@ -45,7 +45,7 @@ from api.schemas import (
     LoginBrowserStartResponse,
     LoginSessionRead,
 )
-from api.services import account_store, novnc_client, vpn_manager_client
+from api.services import account_store, novnc_client, vpn_manager_client, vpn_pool
 from autotok import settings
 
 router = APIRouter(prefix="/api/login/browser", tags=["login"])
@@ -294,6 +294,7 @@ def complete_browser_login(
             has_valid_session=True,
             last_used_at=now_utc(),
         )
+        vpn_pool.auto_assign(acct, session)
     else:
         acct.cookie_path = cookie_path
         acct.has_valid_session = True

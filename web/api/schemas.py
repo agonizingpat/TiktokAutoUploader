@@ -37,7 +37,16 @@ class AccountRead(BaseModel):
     cookie_path: str
     has_valid_session: bool
     vpn_config_id: Optional[str] = None
+    vpn_ip: str = ""
+    vpn_status: str = ""
+    vpn_error: str = ""
+    vpn_checked_at: Optional[datetime] = None
     proxy: Optional[str] = None  # masked: http://user:****@host:port
+    login_status: str = ""
+    login_detail: str = ""
+    login_identity: str = ""
+    login_checked_at: Optional[datetime] = None
+    import_source: str = ""
     created_at: datetime
     updated_at: datetime
     last_used_at: Optional[datetime]

@@ -17,6 +17,19 @@ def allowed_hosts() -> set[str]:
     return set(DEFAULT_ALLOWED_HOSTS) | {h.strip().lower() for h in extra.split(",") if h.strip()}
 
 
+def host_allowed(name: str) -> bool:
+    """Exact match, or suffix match for entries like ``*.example.com``."""
+    name = name.lower()
+    for allowed in allowed_hosts():
+        if allowed.startswith("*."):
+            suffix = allowed[2:]
+            if name == suffix or name.endswith("." + suffix):
+                return True
+        elif name == allowed:
+            return True
+    return False
+
+
 def hostname(host_header: str) -> str:
     """The host name in a Host header or Origin authority, without the port."""
     value = host_header.strip().lower()

@@ -11,6 +11,10 @@ class VideoLinkTask(SQLModel, table=True):
     account_id: int = Field(foreign_key="accounts.id", index=True)
     video_url: str = Field(max_length=2048)
     action_type: str = Field(default="save_and_copy", max_length=24)
+    # Tasks created together by one campaign (repeat N times every X minutes).
+    campaign_id: Optional[str] = Field(default=None, max_length=32)
+    campaign_step: Optional[int] = Field(default=None)
+    campaign_total: Optional[int] = Field(default=None)
     scheduled_for: datetime = Field(index=True)
     # scheduled -> running -> succeeded | failed | cancelled
     status: str = Field(default="scheduled", index=True, max_length=16)

@@ -8,6 +8,7 @@ threads own their Playwright objects for their entire lifetime.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import logging
 import queue
@@ -167,15 +168,23 @@ def _account_cookies(account) -> list[dict]:
         normalized_domain = domain.lower().lstrip(".")
         if normalized_domain != "tiktok.com" and not normalized_domain.endswith(".tiktok.com"):
             continue
+        if isinstance(raw.get("hostOnly"), bool):
+            # Cookies written by the ZIP importer carry explicit host-only
+            # semantics: reproduce the exact cookie (no leading dot = host-only).
+            exact_domain = normalized_domain if raw["hostOnly"] else "." + normalized_domain
+        else:
+            # Legacy account files: host-only exports (tiktok.com / www.tiktok.com)
+            # must still cover the www host TikTok uses, so normalize to the parent.
+            exact_domain = ".tiktok.com"
         cookie = {
             "name": str(raw["name"]),
             "value": str(raw["value"]),
-            # Host-only exports (tiktok.com / www.tiktok.com) must still cover
-            # the www host TikTok actually uses, so normalize to the parent.
-            "domain": ".tiktok.com",
+            "domain": exact_domain,
             "path": str(raw.get("path") or "/"),
         }
-        if raw.get("expires") is not None:
+        if raw.get("session") is True:
+            pass  # session cookie: no expiry
+        elif raw.get("expires") is not None:
             try:
                 expires = int(float(raw["expires"]))
                 if expires > 0:
@@ -319,15 +328,18 @@ def _apply_profile_command(state: _ProfileState, context, page, action: str, pay
         fyp["last_error"] = None
         return {"ok": True, **fyp}
 
-    if action in {"save_and_copy", "like_and_copy", "save_like_copy"}:
+    _video_legacy = {"save_and_copy": "save+copy", "like_and_copy": "like+copy", "save_like_copy": "like+save+copy"}
+    _video_steps = set(_video_legacy.get(str(action), str(action)).split("+"))
+    if action in _video_legacy or (_video_steps and _video_steps <= {"like", "save", "copy"}):
         # Operate only on the exact video opened by this task. TikTok's UI is
         # dynamic, so every step is checked and failures are surfaced rather
         # than guessing or clicking a nearby control.
         from urllib.parse import urlparse
         import re
 
-        want_save = action in {"save_and_copy", "save_like_copy"}
-        want_like = action in {"like_and_copy", "save_like_copy"}
+        want_save = "save" in _video_steps
+        want_like = "like" in _video_steps
+        want_copy = "copy" in _video_steps
         save_result = "skipped"
         like_result = "skipped"
 
@@ -564,6 +576,12 @@ def _apply_profile_command(state: _ProfileState, context, page, action: str, pay
             else:
                 like_result = "already_liked"
 
+        if not want_copy:
+            fyp["page_url"] = page.url
+            fyp["last_error"] = None
+            return {"ok": True, "save_result": save_result, "like_result": like_result,
+                    "video_url": page.url, "copied_url": None, "verified_video_id": resolved_id}
+
         # Open TikTok's own Share menu and click its visible Copy link action.
         share = first_visible(
             page.locator('[data-e2e="share-icon"]'),
@@ -712,7 +730,67 @@ def _apply_profile_command(state: _ProfileState, context, page, action: str, pay
         fyp["last_error"] = None
         return {"ok": True, **fyp}
 
+    if action == "verify_login":
+        return _verify_login(context, page, payload or {})
+
     raise ValueError(f"unsupported profile command: {action}")
+
+
+_ACCOUNT_INFO_JS = """async () => {
+  try {
+    const r = await fetch('/passport/web/account/info/?aid=1459&app_name=tiktok_web', {credentials: 'include'});
+    let j = null; try { j = await r.json(); } catch (e) { return {http_status: r.status, parse_error: true}; }
+    const d = (j && j.data) || {};
+    const uid = d.user_id_str || (d.user_id ? String(d.user_id) : null);
+    return {http_status: r.status, message: (j && j.message) || null, user_id: uid,
+            username: d.username || d.unique_id || null, error_code: d.error_code || null,
+            error_name: d.name || d.description || null};
+  } catch (e) { return {fetch_error: String(e).slice(0, 200)}; }
+}"""
+
+
+def _verify_login(context, page, payload: dict) -> dict:
+    """Check this profile's own browser context for a real TikTok login.
+
+    Never returns cookie values: only whether the session cookie is present,
+    whether its hash matches the imported session, and what TikTok reports.
+    """
+    expected_hash = str(payload.get("expected_session_hash") or "")
+    jar = context.cookies(["https://www.tiktok.com/"])
+    session_cookie = next((c for c in jar if c.get("name") == SESSION_COOKIE and c.get("value")), None)
+    result: dict = {
+        "cookie_present": session_cookie is not None,
+        "tiktok_cookie_count": len(jar),
+        "session_matches_import": None,
+    }
+    if session_cookie is not None:
+        actual = hashlib.sha256(str(session_cookie["value"]).encode("utf-8")).hexdigest()
+        # Only the hash (same as the API's session_fingerprint) leaves the browser,
+        # so the API can adopt a login the user made here themselves.
+        result["live_session_hash"] = actual
+        if expected_hash:
+            result["session_matches_import"] = hmac.compare_digest(actual, expected_hash)
+    if session_cookie is None:
+        return result
+    try:
+        page.goto("https://www.tiktok.com/", wait_until="domcontentloaded", timeout=45_000)
+        page.wait_for_timeout(3000)
+    except Exception as exc:
+        result["navigation_error"] = str(exc)[:200]
+        return result
+    result["page_url"] = page.url
+    try:
+        result["challenge_detected"] = bool(
+            "verify" in page.url or "captcha" in page.url
+            or page.locator("#captcha-verify-container, .captcha_verify_container, "
+                            "iframe[src*='captcha'], [class*='captcha-verify']").count() > 0
+        )
+        result["login_button_visible"] = page.locator("[data-e2e='top-login-button']").first.is_visible()
+    except Exception:
+        result["challenge_detected"] = False
+        result["login_button_visible"] = None
+    result["account_info"] = page.evaluate(_ACCOUNT_INFO_JS)
+    return result
 
 
 def _profile_worker(

@@ -19,14 +19,26 @@ def open_profile(account_id: int, username: str, *, session_id: str,
             "account_id": account_id, "username": username, "session_id": session_id,
             "callback_token": callback_token, "vpn_config_id": vpn_config_id,
         })
-        r.raise_for_status()
+        if r.status_code >= 400:
+            detail = f"VPN manager returned HTTP {r.status_code}"
+            try:
+                detail = r.json().get("detail", detail)
+            except Exception:
+                pass
+            raise RuntimeError(f"VPN worker could not start: {detail}")
         return r.json()
 
 def profile_browsers() -> dict:
     with httpx.Client(timeout=20) as client:
         r = client.get(f"{_BASE}/internal/profiles", headers=_headers())
         r.raise_for_status()
-        return r.json()
+        data = r.json()
+    try:  # keep exit IPs and real worker errors on the account + activity feed
+        from api.services import vpn_state
+        vpn_state.record(data.get("profiles", []) if isinstance(data, dict) else [])
+    except Exception:
+        pass
+    return data
 
 def profile_status(account_id: int, username: str | None = None) -> dict | None:
     try:

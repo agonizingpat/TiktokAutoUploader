@@ -87,6 +87,23 @@ def _cleanup_stage(client, account_id: int) -> None:
     except Exception:
         pass
 
+def _worker_failure_reason(container) -> str:
+    """Last meaningful line the worker printed. bootstrap.py never prints keys or config."""
+    try:
+        lines = container.logs(tail=80).decode("utf-8", "replace").splitlines()
+    except Exception:
+        return ""
+    for line in reversed(lines):
+        s = line.strip()
+        if "startup failed" in s or "handshake" in s.lower():
+            return s[:300]
+    for line in reversed(lines):
+        s = line.strip()
+        if "failed" in s.lower() or "error" in s.lower():
+            return s[:300]
+    return ""
+
+
 def _config_info(config_path: Path) -> dict:
     import base64, binascii
     text = config_path.read_text(encoding="utf-8")
@@ -275,7 +292,7 @@ def open_profile(body: StartBody, authorization: str | None = Header(default=Non
                     security_opt=["no-new-privileges:true"], read_only=True,
                     tmpfs={"/tmp": "rw,noexec,nosuid,size=256m,mode=1777", "/run": "rw,nosuid,size=64m,mode=755",
                            "/var/tmp": "rw,noexec,nosuid,size=64m,mode=1777"},
-                    shm_size="512m", init=True, restart_policy={"Name": "unless-stopped"},
+                    shm_size="512m", init=True, restart_policy={"Name": "on-failure", "MaximumRetryCount": 2},
                 )
                 created = client.api.create_container(
                     WORKER_IMAGE, name=name,
@@ -319,15 +336,25 @@ def open_profile(body: StartBody, authorization: str | None = Header(default=Non
                     last_error = h.json().get("error", "VPN watchdog reported failure")
                     break
                 last_error = h.text[:200]
-            except Exception as exc: last_error = str(exc)
+            except Exception as exc:
+                last_error = str(exc)
+                # A worker whose bootstrap exited (bounded restarts) will never answer:
+                # stop waiting and report its own reason instead of a 90s timeout.
+                try:
+                    container.reload()
+                    if container.status in ("exited", "dead") or int(container.attrs.get("RestartCount", 0) or 0) >= 2:
+                        deadline = 0
+                except Exception:
+                    pass
             time.sleep(2)
         else:
+            reason = _worker_failure_reason(container)
             try:
                 container.stop(timeout=5)
                 container.remove()
             except Exception: pass
             _cleanup_stage(client, body.account_id)
-            raise HTTPException(503, f"VPN worker did not become ready; browser was not started ({last_error or 'timeout'})")
+            raise HTTPException(503, f"VPN worker did not become ready; browser was not started ({reason or last_error or 'timeout'})")
         if last_error and h.status_code == 200 and h.json().get("status") == "failed":
             try:
                 container.stop(timeout=5)
@@ -442,10 +469,13 @@ def profiles(authorization: str | None = Header(default=None)):
                 "vpn_status": "stopped" if container.status != "running" else "connecting",
                 "session_id": None, "vpn_ip": None, "vpn_ipv6": None}
         if container.status in ("exited", "dead", "restarting"):
+            # Keep the worker's own reason (it never prints keys or config contents).
+            reason = _worker_failure_reason(container)
             try: container.remove(force=True)
             except Exception: pass
             _cleanup_stage(client, account_id)
-            item["error"] = "VPN worker exited or entered a restart loop; worker removed, browser profile preserved"
+            item["error"] = ("VPN worker exited or entered a restart loop; worker removed, browser profile preserved"
+                             + (f" - reason: {reason}" if reason else ""))
         elif container.status == "running":
             try:
                 worker_ip = _worker_control_ip(container, control_net)

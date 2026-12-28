@@ -1,0 +1,136 @@
+# Development overlay — NOT used by production deploys.
+#
+# docker-compose.dev.yml is only loaded when passed explicitly with -f, and all
+# of its services sit behind the "dev" profile, so `docker compose up` (what
+# deploy/deploy.sh runs) never sees or starts them.
+#
+# What it gives you:
+#   api-dev      FastAPI with the real source bind-mounted and uvicorn --reload
+#                (Python edits apply in ~1s). FYP worker disabled on purpose:
+#                the production api's worker keeps processing sessions from the
+#                shared DB, so FYP keeps working while you edit.
+#   scheduler-dev same source mounts for the scheduler worker. Safe to run next
+#                to production: job claims are atomic (UPDATE ... WHERE
+#                status='pending'), so a job can never be executed twice.
+#   web-dev      Vite dev server with HMR on http://127.0.0.1:5173, proxying
+#                /api, /novnc and /vpn-browser to the compose network exactly
+#                like the production nginx does.
+#
+# Usage (from the repo root):
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile dev up -d
+#   open http://127.0.0.1:5173/thought
+#
+# Stop without touching production:
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile dev stop api-dev scheduler-dev web-dev
+#
+# Both stacks share ./data (SQLite in WAL mode + account files). Reads and the
+# odd write are safe concurrently; avoid scheduling real uploads from the dev
+# UI while testing scheduler changes.
+
+services:
+  api-dev:
+    profiles: ["dev"]
+    # Reuse the production image for its Python dependencies; the source
+    # bind-mounts below shadow the baked-in code.
+    image: tiktok-api:latest
+    command: ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000",
+              "--reload", "--reload-dir", "/app"]
+    working_dir: /data
+    environment:
+      - TIKTOK_API_DB_PATH=/data/tiktok.db
+      - AUTOTOK_HOME=/data/autotok
+      - AUTOTOK_VIDEOS_DIR=/data/VideosDirPath
+      - NOVNC_CONTROL_URL=http://novnc:7900
+      - NOVNC_PUBLIC_URL=/novnc/vnc.html
+      - VPN_MANAGER_URL=http://vpn-manager:7901
+      - AUTOTOK_VPN_MANAGER_TOKEN=${AUTOTOK_VPN_MANAGER_TOKEN:-}
+      - AUTOTOK_MAX_VPN_TUNNELS=${AUTOTOK_MAX_VPN_TUNNELS:-10}
+      - API_PUBLIC_URL=http://api-dev:8000
+      - AUTOTOK_ALLOWED_HOSTS=api-dev,drinks-stuffed-overseas-sandy.trycloudflare.com
+      # The production api already runs the FYP worker against this DB; a
+      # second one would race it for sessions.
+      - AUTOTOK_FYP_WORKER=0
+      - AUTOTOK_BROWSER=${AUTOTOK_BROWSER:-local}
+      - BROWSERBASE_API_KEY=${BROWSERBASE_API_KEY:-}
+      - BROWSERBASE_PROJECT_ID=${BROWSERBASE_PROJECT_ID:-}
+      - STEEL_API_KEY=${STEEL_API_KEY:-}
+      - STEEL_BASE_URL=${STEEL_BASE_URL:-}
+    volumes:
+      - ./data:/data
+      - ./autotok:/app/autotok
+      - ./web/api:/app/api
+      # Proton auto-provisioning: creds + confgen binary (image may predate the COPY).
+      - ${AUTOTOK_AGENT_DIR:-/home/user/.config/autotok-agent}:/run/autotok-agent:ro
+      - ./tools/protonvpn-wg-confgen:/usr/local/bin/protonvpn-wg-confgen:ro
+    ports:
+      - "127.0.0.1:8001:8000"
+    restart: unless-stopped
+
+  scheduler-dev:
+    profiles: ["dev"]
+    image: tiktok-scheduler:latest
+    command: ["python", "-m", "scheduler.main"]
+    working_dir: /data
+    environment:
+      - TIKTOK_API_DB_PATH=/data/tiktok.db
+      - AUTOTOK_HOME=/data/autotok
+      - AUTOTOK_VIDEOS_DIR=/data/VideosDirPath
+      - VPN_MANAGER_URL=http://vpn-manager:7901
+      - AUTOTOK_VPN_MANAGER_TOKEN=${AUTOTOK_VPN_MANAGER_TOKEN:-}
+      - SCHEDULER_POLL_SECONDS=30
+      - SCHEDULER_CONCURRENCY=1
+      - AUTOTOK_BROWSER=${AUTOTOK_BROWSER:-local}
+      - BROWSERBASE_API_KEY=${BROWSERBASE_API_KEY:-}
+      - BROWSERBASE_PROJECT_ID=${BROWSERBASE_PROJECT_ID:-}
+      - STEEL_API_KEY=${STEEL_API_KEY:-}
+      - STEEL_BASE_URL=${STEEL_BASE_URL:-}
+    volumes:
+      - ./data:/data
+      - ./autotok:/app/autotok
+      - ./web/api:/app/api
+      - ./web/scheduler:/app/scheduler
+    restart: unless-stopped
+
+  web-dev:
+    profiles: ["dev"]
+    image: node:20-alpine
+    working_dir: /app
+    # Install deps once into the named volume (the host's node_modules is a
+    # different platform and stays hidden under the mount), then run Vite.
+    command: >
+      sh -c "[ -x node_modules/.bin/vite ] || npm ci;
+             exec npm run dev -- --host 0.0.0.0 --port 5173 --config vite.config.dev.ts"
+    volumes:
+      - ./web/frontend:/app
+      - web-dev-node-modules:/app/node_modules
+    ports:
+      - "127.0.0.1:5173:5173"
+    restart: unless-stopped
+
+  # Minimal localhost-only file editor for browser-based tools (Zite). Repo
+  # root is mounted at /repo; the app enforces a denylist (.env*, data/,
+  # backups/, .git, review artifacts) and only allows read/write — no shell,
+  # no delete. Set AUTOTOK_EDIT_TOKEN in .env to require a bearer token.
+  editor-dev:
+    profiles: ["dev"]
+    image: tiktok-api:latest
+    command: ["uvicorn", "edit_server:app", "--host", "0.0.0.0", "--port", "8090"]
+    working_dir: /app
+    environment:
+      - AUTOTOK_REPO=/repo
+      - AUTOTOK_EDIT_TOKEN_FILE=/run/secrets/autotok_edit_token
+    volumes:
+      - ./:/repo
+      - ./tools/edit_server.py:/app/edit_server.py:ro
+    ports:
+      - "127.0.0.1:8090:8090"
+    secrets:
+      - autotok_edit_token
+    restart: unless-stopped
+
+secrets:
+  autotok_edit_token:
+    file: /home/user/.config/autotok-agent/edit_token
+
+volumes:
+  web-dev-node-modules:

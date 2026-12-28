@@ -188,7 +188,12 @@ def _read_config(config_id: str) -> tuple[Path, dict]:
 
 
 @router.get("/configs")
-def list_configs():
+def list_configs(session: Session = Depends(get_session)):
+    assigned = {
+        row.vpn_config_id: row.username
+        for row in session.exec(select(Account)).all()
+        if row.vpn_config_id
+    }
     items = []
     for path in sorted(_config_dir().glob("*.conf")):
         config_id = path.stem
@@ -205,9 +210,11 @@ def list_configs():
             display_name = path.name
         try:
             info = _parse_wireguard(path.read_text(encoding="utf-8"))
-            items.append({"id": config_id, "name": display_name, "endpoint": info["endpoint"]})
+            items.append({"id": config_id, "name": display_name, "endpoint": info["endpoint"],
+                          "assigned_to": assigned.get(config_id)})
         except Exception:
-            items.append({"id": config_id, "name": display_name, "endpoint": None, "invalid": True})
+            items.append({"id": config_id, "name": display_name, "endpoint": None,
+                          "invalid": True, "assigned_to": assigned.get(config_id)})
     return {"configs": items}
 
 

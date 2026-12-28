@@ -295,6 +295,12 @@ def run_video_link_task(row: VideoLinkTask) -> tuple[bool, str, Optional[str]]:
             return False, "Assigned account no longer exists", None
         if not account.has_valid_session:
             return False, "Account has no verified TikTok login session; log in and retry", None
+        if not account.vpn_config_id:
+            activity_log.record(
+                source="video_link", level="error", account=account.username, ref=f"video_link:{row.id}",
+                message="video task refused: account has no Proton VPN config, it would run on the machine's own IP (use New USA IP)",
+            )
+            return False, "Account has no Proton VPN config assigned; give it a USA IP first", None
         account_id = account.id
         username = account.username
         browser_account = SimpleNamespace(
@@ -310,6 +316,11 @@ def run_video_link_task(row: VideoLinkTask) -> tuple[bool, str, Optional[str]]:
         ref=f"video_link:{row.id}",
         message=f"video link task started: {row.action_type} {row.video_url[:120]}",
     )
+
+    def _vlog(level: str, message: str) -> None:
+        activity_log.record(source="video_link", level=level, account=username,
+                            ref=f"video_link:{row.id}", message=message)
+
     try:
         # Reuse an already-open profile or start the persistent account browser.
         # Keep the API's signed callback marker aligned with the browser owner's
@@ -351,46 +362,73 @@ def run_video_link_task(row: VideoLinkTask) -> tuple[bool, str, Optional[str]]:
             if profile and profile.get("status") == "active":
                 break
             if profile and profile.get("status") in {"failed", "closed"}:
+                _vlog("error", f"browser failed to start: {profile.get('error') or profile.get('status')}")
                 return False, profile.get("error") or "Account browser failed to start", None
             time.sleep(1)
         if not profile or profile.get("status") != "active":
+            _vlog("error", f"browser not ready: {(profile or {}).get('error') or 'timed out after 50s'}")
             return False, "Timed out waiting for the account browser to become ready", None
-        browser_action = row.action_type if row.action_type in {"save_and_copy", "like_and_copy", "save_like_copy"} else "save_and_copy"
+        _vlog("info", f"browser active in its own VPN worker, exit IP {profile.get('vpn_ip') or 'not reported'}")
+        legacy = {"save_and_copy": "save+copy", "like_and_copy": "like+copy", "save_like_copy": "like+save+copy"}
+        browser_action = legacy.get(row.action_type or "", row.action_type or "save+copy")
+        steps = {s for s in browser_action.split("+") if s}
+        if not steps or not steps <= {"like", "save", "copy"}:
+            return False, f"Unknown action {row.action_type!r}", None
         result = fyp_browser.command(
             browser_account, browser_action, {"video_url": row.video_url}, timeout=210
         )
         if not isinstance(result, dict) or not result.get("ok"):
             detail = result.get("error") if isinstance(result, dict) else None
-            return False, str(detail or "TikTok did not confirm the requested action and copied link"), None
+            _vlog("error", f"browser action '{browser_action}' failed: {detail or 'TikTok did not confirm it'}")
+            return False, str(detail or "TikTok did not confirm the requested action"), None
+        parts = []
+        save_result = str(result.get("save_result") or "")
+        like_result = str(result.get("like_result") or "")
+        failures = []
+        if "like" in steps:
+            ok_like = like_result in ("liked", "already_liked")
+            _vlog("success" if ok_like else "error", f"like step: {like_result or 'no result'}")
+            if ok_like:
+                parts.append("Liked" if like_result == "liked" else "Already liked")
+            else:
+                failures.append(f"like was not confirmed ({like_result or 'no result'})")
+        if "save" in steps:
+            ok_save = save_result in ("saved", "already_saved")
+            _vlog("success" if ok_save else "error", f"save step: {save_result or 'no result'}")
+            if ok_save:
+                parts.append("Saved to Favorites" if save_result == "saved" else "Favorites already saved")
+            else:
+                failures.append(f"save to Favorites was not confirmed ({save_result or 'no result'})")
+        if failures:
+            # A requested step that silently did nothing is a failure, not a success.
+            return False, "; ".join(failures), None
+        if "copy" not in steps:
+            return True, "; ".join(parts) or "Done", None
         copied_url = result.get("copied_url")
         verified_id = str(result.get("verified_video_id") or "")
         if not isinstance(copied_url, str) or not verified_id.isdigit():
+            _vlog("error", "copy step: browser returned no verified Share link")
             return False, "Browser returned an incomplete or unverified Share link result", None
         from urllib.parse import urlparse
         parsed_copy = urlparse(copied_url)
         allowed_hosts = {"www.tiktok.com", "tiktok.com", "m.tiktok.com", "vm.tiktok.com", "vt.tiktok.com"}
         if (parsed_copy.scheme != "https" or (parsed_copy.hostname or "").lower() not in allowed_hosts
                 or parsed_copy.username or parsed_copy.password or parsed_copy.port not in (None, 443)):
+            _vlog("error", "copy step: copied link is not a secure TikTok URL")
             return False, "Browser returned a non-TikTok or insecure Share link", None
-        # Independently enforce the browser owner's verification against both
-        # canonical input and canonical copied URLs when those IDs are present.
         import re
         input_match = re.search(r"/video/(\d+)(?:[/?#]|$)", row.video_url)
         copied_match = re.search(r"/video/(\d+)(?:[/?#]|$)", copied_url)
         if ((input_match and input_match.group(1) != verified_id)
                 or (copied_match and copied_match.group(1) != verified_id)):
+            _vlog("error", f"copy step: copied link video id {verified_id} does not match the scheduled video")
             return False, "Browser verification ID does not match the scheduled video", None
-        parts = []
-        save_result = str(result.get("save_result") or "")
-        like_result = str(result.get("like_result") or "")
-        if browser_action in {"save_and_copy", "save_like_copy"}:
-            parts.append("Saved to Favorites" if save_result == "saved" else "Favorites already saved" if save_result == "already_saved" else "Favorites skipped")
-        if browser_action in {"like_and_copy", "save_like_copy"}:
-            parts.append("Liked" if like_result == "liked" else "Already liked" if like_result == "already_liked" else "Like skipped")
+        _vlog("success", f"copy step: copied {copied_url} matches video id {verified_id}")
         parts.append(f"Share > Copy link verified ({verified_id})")
         return True, "; ".join(parts), copied_url
     except Exception as exc:
         log.exception("video link task %s failed", row.id)
+        _vlog("error", f"task crashed: {type(exc).__name__}: {str(exc)[:200]}")
         return False, f"TikTok video-link task failed: {exc}", None
 
 

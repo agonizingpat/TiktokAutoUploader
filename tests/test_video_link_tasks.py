@@ -29,7 +29,7 @@ def client(engine):
 
 def test_create_and_list_save_copy_task(client, engine):
     with Session(engine) as session:
-        account = Account(username="alice", cookie_path="x", has_valid_session=True)
+        account = Account(username="alice", cookie_path="x", has_valid_session=True, vpn_config_id="a" * 32)
         session.add(account)
         session.commit()
         session.refresh(account)
@@ -131,7 +131,8 @@ def test_action_types_are_accepted_and_validated(client, engine):
         account_id = account.id
     when = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
     url = "https://www.tiktok.com/@creator/video/1234567890123456789"
-    for action in ("save_and_copy", "like_and_copy", "save_like_copy"):
+    for action, canonical in (("save_and_copy", "save+copy"), ("like_and_copy", "like+copy"),
+                              ("save_like_copy", "like+save+copy"), ("copy+like+save", "like+save+copy")):
         response = client.post("/api/video-link-tasks", json={
             "account_id": account_id,
             "video_url": url,
@@ -139,7 +140,7 @@ def test_action_types_are_accepted_and_validated(client, engine):
             "action_type": action,
         })
         assert response.status_code == 201
-        assert response.json()["action_type"] == action
+        assert response.json()["action_type"] == canonical
     invalid = client.post("/api/video-link-tasks", json={
         "account_id": account_id,
         "video_url": url,
@@ -152,7 +153,7 @@ def test_action_types_are_accepted_and_validated(client, engine):
 def test_scheduler_executes_and_stores_verified_share_link(engine, monkeypatch):
     from scheduler import worker
     with Session(engine) as session:
-        account = Account(username="alice", cookie_path="x", has_valid_session=True)
+        account = Account(username="alice", cookie_path="x", has_valid_session=True, vpn_config_id="a" * 32)
         session.add(account)
         session.commit()
         session.refresh(account)
@@ -210,7 +211,7 @@ def test_video_link_stale_timeout_has_room_for_bounded_browser_work(engine):
 def test_worker_rejects_mismatched_copied_video_id(engine, monkeypatch):
     from scheduler import worker
     with Session(engine) as session:
-        account = Account(username="alice", cookie_path="x", has_valid_session=True)
+        account = Account(username="alice", cookie_path="x", has_valid_session=True, vpn_config_id="a" * 32)
         session.add(account)
         session.commit()
         session.refresh(account)
@@ -227,6 +228,7 @@ def test_worker_rejects_mismatched_copied_video_id(engine, monkeypatch):
     monkeypatch.setattr(worker.fyp_browser, "profile_status", lambda account: browser_account)
     monkeypatch.setattr(worker.fyp_browser, "command", lambda *a, **k: {
         "ok": True,
+        "save_result": "saved",
         "copied_url": "https://www.tiktok.com/@creator/video/9999999999999999999",
         "verified_video_id": "9999999999999999999",
     })
@@ -240,7 +242,7 @@ def test_scheduler_runs_like_and_copy_action(engine, monkeypatch):
     from scheduler import worker
     url = "https://www.tiktok.com/@creator/video/1234567890123456789"
     with Session(engine) as session:
-        account = Account(username="liker", cookie_path="x", has_valid_session=True)
+        account = Account(username="liker", cookie_path="x", has_valid_session=True, vpn_config_id="b" * 32)
         session.add(account)
         session.commit()
         session.refresh(account)
@@ -261,7 +263,7 @@ def test_scheduler_runs_like_and_copy_action(engine, monkeypatch):
     monkeypatch.setattr(worker.fyp_browser, "command", command)
     ok, message, copied = worker.run_video_link_task(task)
     assert ok and copied == url
-    assert calls == [("like_and_copy", {"video_url": url})]
+    assert calls == [("like+copy", {"video_url": url})]
     assert "Liked" in message and "Favorites" not in message
 
 
@@ -269,7 +271,7 @@ def test_scheduler_runs_save_like_copy_action(engine, monkeypatch):
     from scheduler import worker
     url = "https://www.tiktok.com/@creator/video/1234567890123456789"
     with Session(engine) as session:
-        account = Account(username="saverliker", cookie_path="x", has_valid_session=True)
+        account = Account(username="saverliker", cookie_path="x", has_valid_session=True, vpn_config_id="c" * 32)
         session.add(account)
         session.commit()
         session.refresh(account)
@@ -290,5 +292,5 @@ def test_scheduler_runs_save_like_copy_action(engine, monkeypatch):
     monkeypatch.setattr(worker.fyp_browser, "command", command)
     ok, message, copied = worker.run_video_link_task(task)
     assert ok and copied == url
-    assert calls == [("save_like_copy", {"video_url": url})]
+    assert calls == [("like+save+copy", {"video_url": url})]
     assert "Saved to Favorites" in message and "Already liked" in message

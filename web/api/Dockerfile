@@ -10,6 +10,10 @@ COPY autotok /app/autotok
 
 COPY web/api /app/api
 
+# Headless Proton WireGuard config generator used by vpn_pool auto-provisioning.
+COPY tools/protonvpn-wg-confgen /usr/local/bin/protonvpn-wg-confgen
+RUN chmod 755 /usr/local/bin/protonvpn-wg-confgen
+
 EXPOSE 8000
 
 # Reload disabled in prod; enable via --reload when developing.

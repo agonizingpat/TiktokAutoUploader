@@ -19,6 +19,16 @@ export interface Account {
   display_name: string | null;
   cookie_path: string;
   has_valid_session: boolean;
+  vpn_config_id?: string | null;
+  login_status?: string;
+  login_detail?: string;
+  login_identity?: string;
+  login_checked_at?: string | null;
+  vpn_ip?: string;
+  vpn_status?: string;
+  vpn_error?: string;
+  vpn_checked_at?: string | null;
+  import_source?: string;
   proxy: string | null; // masked, e.g. http://user:****@host:port
   created_at: string;
   updated_at: string;
@@ -69,25 +79,50 @@ export interface ZipImportCandidate {
   account_hint: string | null;
   has_sessionid: boolean;
   tiktok_cookie_count: number;
+  auth_cookie_names?: string[];
+  non_tiktok_cookie_count?: number;
+  expected_uid_hint?: string | null;
+  multi_sids_user_count?: number;
   session_expired?: boolean;
   status: string;
   warnings?: string[];
+  already_imported_as?: string | null;
+  proposed_name?: string | null;
+}
+
+export interface ZipRejected {
+  source_file: string;
+  source_index: number;
+  reason: "ambiguous" | "expired" | "incomplete" | "duplicate" | string;
+  detail: string;
+  tiktok_cookie_count: number;
+}
+
+export interface ZipImportReport {
+  json_files_found: number;
+  json_files_parsed?: number;
+  cookie_collections_found?: number;
+  cookie_records_found: number;
+  domain_count?: number;
+  tiktok_cookie_records: number;
+  non_tiktok_cookie_records: number;
+  invalid_cookie_records: number;
+  duplicate_cookie_records: number;
+  expired_cookie_records?: number;
+  sessionid_cookie_records?: number;
+  sessionid_ss_cookie_records?: number;
+  multi_sids_user_ids?: number;
+  duplicate_sessions: number;
+  independent_session_candidates: number;
+  candidates: ZipImportCandidate[];
+  rejected?: ZipRejected[];
+  files_ignored: string[];
+  errors: string[];
+  notes?: string[];
 }
 
 export interface ZipImportPreview {
-  report: {
-    json_files_found: number;
-    cookie_records_found: number;
-    tiktok_cookie_records: number;
-    non_tiktok_cookie_records: number;
-    invalid_cookie_records: number;
-    duplicate_cookie_records: number;
-    duplicate_sessions: number;
-    independent_session_candidates: number;
-    candidates: ZipImportCandidate[];
-    files_ignored: string[];
-    errors: string[];
-  };
+  report: ZipImportReport;
   proposed_names: string[];
   existing_account_count: number;
   max_archive_bytes: number;
@@ -96,10 +131,11 @@ export interface ZipImportPreview {
 export interface ZipImportResultItem {
   source_file: string;
   source_index: number;
-  username: string;
-  status: string;
+  username: string | null;
+  status: "imported" | "already_imported" | "failed" | string;
   account_id: number | null;
   error: string | null;
+  cookie_count?: number;
   verification: string;
   file_preserved?: boolean;
 }
@@ -107,9 +143,11 @@ export interface ZipImportResultItem {
 export interface ZipImportResult {
   results: ZipImportResultItem[];
   imported_count: number;
+  group?: { id: number; name: string } | null;
+  already_imported_count?: number;
   failed_count: number;
   verification: string;
-  report: ZipImportPreview["report"];
+  report: ZipImportReport;
 }
 
 export const Accounts = {
@@ -118,7 +156,9 @@ export const Accounts = {
     api.post<Account>("/accounts", { username, display_name }).then(r => r.data),
   remove: (id: number) => api.delete(`/accounts/${id}`),
   importFromDisk: () => api.post<Account[]>("/accounts/import-from-disk").then(r => r.data),
-  importJson: (payload: unknown, accountName?: string) => api.post<Account>("/accounts/import-json", payload, { params: accountName ? { account_name: accountName } : undefined }).then(r => r.data),
+  importJson: (payload: unknown, accountName?: string, sourceName?: string) => api.post<Account>("/accounts/import-json", payload, { params: { ...(accountName ? { account_name: accountName } : {}), ...(sourceName ? { source_name: sourceName } : {}) } }).then(r => r.data),
+  vpnStatus: (id: number) => api.get<{ vpn_config_id: string | null; vpn_status: string; vpn_ip: string | null; error?: string | null; detail: string }>(`/accounts/${id}/vpn/status`).then(r => r.data),
+  vpnBackfill: () => api.post<{ checked: number; assigned: string[]; failed: string[] }>("/accounts/vpn/backfill").then(r => r.data),
   update: (id: number, patch: { display_name?: string; proxy?: string }) =>
     api.patch<Account>(`/accounts/${id}`, patch).then(r => r.data),
   check: (id: number) =>
@@ -128,6 +168,9 @@ export const Accounts = {
     api.post<Account>("/accounts/browser-profile/create", { username, display_name }).then(r => r.data),
   openBrowserProfile: (id: number) => api.post<{ username: string; session_id: string; status: string; vnc_url: string }>(`/accounts/${id}/browser-profile/open`).then(r => r.data),
   closeBrowserProfile: (id: number) => api.delete(`/accounts/${id}/browser-profile`).then(r => r.data),
+  verifyLogin: (id: number) => api.post<{ queued: boolean; login_status: string }>(`/accounts/${id}/verify-login`).then(r => r.data),
+  verifyAll: () => api.post<{ total: number; queued: number; already_running: number; no_session: number }>("/accounts/verify-all").then(r => r.data),
+  newUsaVpn: (id: number) => api.post<Account>(`/accounts/${id}/vpn/new-usa`).then(r => r.data),
   importZipPreview: (file: File) => {
     const fd = new FormData();
     fd.append("file", file);

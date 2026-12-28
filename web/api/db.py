@@ -71,13 +71,14 @@ def init_db() -> None:
     from api import models  # noqa: F401
     from api import models_activity  # noqa: F401
     from api import models_video_link_tasks  # noqa: F401
+    from api import models_account_groups  # noqa: F401
 
     SQLModel.metadata.create_all(engine)
     _migrate(engine)
 
 
 # Stored in SQLite's PRAGMA user_version once every step of _migrate has finished.
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 10
 
 
 def _migrate(eng: Engine) -> None:
@@ -167,7 +168,62 @@ def _migrate(eng: Engine) -> None:
                 except OperationalError as exc:
                     if "duplicate column name" not in str(exc).lower():
                         raise
+        vlt_exists = conn.exec_driver_sql(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='video_link_tasks'"
+        ).first() is not None
+        if vlt_exists:
+            vlt_columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(video_link_tasks)")}
+            for column, ddl in (("campaign_id", "VARCHAR(32)"), ("campaign_step", "INTEGER"), ("campaign_total", "INTEGER")):
+                if column not in vlt_columns:
+                    try:
+                        conn.exec_driver_sql(f"ALTER TABLE video_link_tasks ADD COLUMN {column} {ddl}")
+                    except OperationalError as exc:
+                        if "duplicate column name" not in str(exc).lower():
+                            raise
+        _migrate_v9(conn)
+        _migrate_v10(conn)
         conn.exec_driver_sql(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+
+def _add_column(conn, table: str, ddl: str) -> None:
+    try:
+        conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {ddl}")
+    except OperationalError as exc:
+        if "duplicate column name" not in str(exc).lower():
+            raise
+
+
+def _migrate_v9(conn) -> None:
+    """Login verification + imported-session fingerprint columns. Safe to repeat."""
+    if conn.exec_driver_sql("SELECT 1 FROM sqlite_master WHERE type='table' AND name='accounts'").first() is None:
+        return
+    cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(accounts)")}
+    for name, ddl in (
+        ("login_status", "login_status VARCHAR(40) NOT NULL DEFAULT ''"),
+        ("login_detail", "login_detail VARCHAR(500) NOT NULL DEFAULT ''"),
+        ("login_identity", "login_identity VARCHAR(128) NOT NULL DEFAULT ''"),
+        ("login_checked_at", "login_checked_at DATETIME"),
+        ("expected_uid", "expected_uid VARCHAR(32) NOT NULL DEFAULT ''"),
+        ("session_fingerprint", "session_fingerprint VARCHAR(64) NOT NULL DEFAULT ''"),
+        ("import_source", "import_source VARCHAR(300) NOT NULL DEFAULT ''"),
+    ):
+        if name not in cols:
+            _add_column(conn, "accounts", ddl)
+
+
+def _migrate_v10(conn) -> None:
+    """VPN worker state on accounts (exit IP, status, last error). Safe to repeat."""
+    if conn.exec_driver_sql("SELECT 1 FROM sqlite_master WHERE type='table' AND name='accounts'").first() is None:
+        return
+    cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(accounts)")}
+    for name, ddl in (
+        ("vpn_ip", "vpn_ip VARCHAR(64) NOT NULL DEFAULT ''"),
+        ("vpn_status", "vpn_status VARCHAR(20) NOT NULL DEFAULT ''"),
+        ("vpn_error", "vpn_error VARCHAR(500) NOT NULL DEFAULT ''"),
+        ("vpn_checked_at", "vpn_checked_at DATETIME"),
+    ):
+        if name not in cols:
+            _add_column(conn, "accounts", ddl)
 
 
 def get_session() -> Iterator[Session]:

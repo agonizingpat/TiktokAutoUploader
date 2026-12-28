@@ -1,9 +1,25 @@
-"""Safe ZIP-to-TikTok-cookie discovery for AutoTok.
+"""Safe ZIP -> independent TikTok login session discovery for AutoTok.
 
-The scanner never extracts archives to disk, never returns cookie values, and
-only creates a session candidate when one exported JSON cookie jar contains its
-own non-empty TikTok ``sessionid``. A shared jar or ``multi_sids`` value is not
-split into multiple accounts.
+Rules this module enforces (see tests/test_zip_importer.py):
+
+* The archive is never extracted to disk and nothing inside it is executed.
+  Entries are read into memory with hard size limits.
+* JSON is parsed with ``json.loads`` on the complete document. No line
+  splitting, no regex cookie extraction.
+* One *cookie collection* (a cookie array, a ``{"cookies": [...]}`` wrapper,
+  one account object, one session map) is the unit of ownership. A collection
+  is one independent TikTok login only when every TikTok session token in it
+  (``sessionid``, ``sessionid_ss``, ``sid_tt``, the sid inside ``sid_guard``)
+  agrees on a single value and ``uid_tt`` is not contradictory.
+* A collection with several different session tokens is AMBIGUOUS: it is
+  reported and no profile is proposed, because its other cookies cannot be
+  attributed to one login.
+* ``multi_sids`` listing several user ids is NOT several logins. It only helps
+  identify which TikTok user id the collection's own sessionid belongs to.
+* The same session found twice (same sessionid) is counted once.
+* Cookie values never leave this module except inside ``SessionCandidate``
+  objects used server-side to write the account file. ``public_report`` is the
+  only thing sent to the frontend and contains no values.
 """
 from __future__ import annotations
 
@@ -17,307 +33,398 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any, Iterable
+from urllib.parse import unquote
 
 MAX_ARCHIVE_BYTES = 25 * 1024 * 1024
 MAX_TOTAL_UNCOMPRESSED = 100 * 1024 * 1024
 MAX_FILES = 500
 MAX_JSON_BYTES = 10 * 1024 * 1024
-MAX_COOKIES_PER_SESSION = 5000
-TIKTOK_DOMAIN_RE = re.compile(r"(^|\.)tiktok(?:v|vcdn|cdn)?\.[a-z.]+$", re.I)
-SAMESITE_MAP = {
-    "strict": "Strict",
-    "lax": "Lax",
-    "none": "None",
-    "no_restriction": "None",
-    "unspecified": None,
+MAX_COMPRESSION_RATIO = 100
+MAX_COOKIES_PER_COLLECTION = 5000
+MAX_IMPORTED_COOKIES_PER_SESSION = 500
+MAX_JSON_DEPTH = 12
+
+SESSION_TOKEN_COOKIES = ("sessionid", "sessionid_ss", "sid_tt")
+AUTH_COOKIE_NAMES = {
+    "sessionid", "sessionid_ss", "sid_tt", "sid_guard", "uid_tt", "uid_tt_ss",
+    "multi_sids", "sid_ucp_v1", "ssid_ucp_v1", "cmpl_token", "passport_auth_status",
+    "passport_auth_status_ss", "tt-target-idc", "store-idc", "tt_csrf_token",
 }
+_TIKTOK_DOMAIN_RE = re.compile(r"(?:^|\.)(?:tiktok|tiktokv|tiktokcdn|tiktokw)\.(?:com|us|eu)$", re.I)
+_DOMAIN_RE = re.compile(r"^[a-z0-9.-]{1,253}$")
+SAMESITE_MAP = {"strict": "Strict", "lax": "Lax", "none": "None", "no_restriction": "None"}
 
 
 class ImportArchiveError(ValueError):
-    pass
+    """The archive as a whole is rejected; nothing is imported."""
 
 
 @dataclass
 class SessionCandidate:
     source_file: str
     source_index: int
-    cookies: list[dict[str, Any]]
+    cookies: list[dict[str, Any]]            # TikTok cookies of THIS login only (server-side)
+    session_fingerprint: str                 # sha256(sessionid); never the value itself
+    expected_uid: str | None = None          # TikTok user id this sessionid belongs to, if provable
     user_agent: str | None = None
     proxy: str | None = None
     account_hint: str | None = None
-    has_sessionid: bool = False
     tiktok_cookie_count: int = 0
-    session_fingerprint: str = ""
-    session_expired: bool = False
+    auth_cookie_names: list[str] = field(default_factory=list)
+    non_tiktok_cookie_count: int = 0
+    multi_sids_user_count: int = 0
     warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class RejectedCollection:
+    source_file: str
+    source_index: int
+    reason: str            # "ambiguous" | "expired" | "incomplete" | "duplicate"
+    detail: str
+    tiktok_cookie_count: int = 0
 
 
 @dataclass
 class ScanReport:
     json_files_found: int = 0
+    json_files_parsed: int = 0
+    cookie_collections_found: int = 0
     cookie_records_found: int = 0
     tiktok_cookie_records: int = 0
+    non_tiktok_cookie_records: int = 0
     invalid_cookie_records: int = 0
     duplicate_cookie_records: int = 0
-    non_tiktok_cookie_records: int = 0
+    expired_cookie_records: int = 0
+    domains: set[str] = field(default_factory=set)
+    sessionid_cookie_records: int = 0
+    sessionid_ss_cookie_records: int = 0
+    multi_sids_user_ids: int = 0
     duplicate_sessions: int = 0
     candidates: list[SessionCandidate] = field(default_factory=list)
+    rejected: list[RejectedCollection] = field(default_factory=list)
     files_ignored: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
 
 
-def _safe_member_name(name: str) -> bool:
-    if not name or "\\" in name or name.startswith("/"):
-        return False
-    p = PurePosixPath(name)
-    return not any(part in ("", ".", "..") for part in p.parts)
+# --------------------------------------------------------------------- cookies
+
+def is_tiktok_domain(domain: str) -> bool:
+    d = str(domain or "").strip().lstrip(".").lower()
+    return bool(_TIKTOK_DOMAIN_RE.search(d))
 
 
-_BINARY_EXPORT_SUFFIXES = (
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico",
-    ".mp4", ".mov", ".mkv", ".avi", ".webm", ".mp3", ".wav",
-    ".zip", ".7z", ".rar", ".tar", ".gz", ".pdf", ".exe", ".dll",
-    ".so", ".bin", ".dat", ".woff", ".woff2", ".ttf", ".otf",
-)
-_TEXT_EXPORT_SUFFIXES = {".txt", ".har", ".cookies", ".cookie", ".ndjson", ".jsonl", ".text"}
-
-
-def _maybe_text_export(name: str) -> bool:
-    lower = name.lower()
-    if lower.endswith(_BINARY_EXPORT_SUFFIXES):
-        return False
-    suffix = PurePosixPath(name).suffix.lower()
-    return suffix in _TEXT_EXPORT_SUFFIXES or not suffix
-
-
-def _is_tiktok_cookie(cookie: dict[str, Any]) -> bool:
-    domain = str(cookie.get("domain") or "").strip().lstrip(".").lower()
-    return domain == "tiktok.com" or domain.endswith(".tiktok.com") or bool(TIKTOK_DOMAIN_RE.fullmatch(domain))
-
-
-def _unix_seconds(value: Any) -> int | None:
+def _unix_seconds(value: Any) -> float | None:
     if isinstance(value, bool) or value is None:
         return None
     try:
         number = float(value)
     except (TypeError, ValueError):
         return None
-    if number <= 0:
+    if number != number or number <= 0:  # NaN, session markers (-1/0)
         return None
-    # Some exporters write milliseconds since epoch.
-    if number > 10_000_000_000:
+    if number > 100_000_000_000:  # milliseconds
         number /= 1000.0
-    return int(number)
+    return number
 
 
-def _normalize_cookie(raw: Any, report: ScanReport | None = None) -> dict[str, Any] | None:
+def normalize_cookie(raw: Any) -> dict[str, Any] | None:
+    """Return a Playwright-compatible cookie that keeps host-only semantics.
+
+    ``hostOnly`` and ``session`` are stored explicitly so the browser seeder
+    can reproduce the exact cookie. A domain cookie is ``.example.com``; a
+    host-only cookie is ``example.com`` (Playwright treats a domain without a
+    leading dot as host-only).
+    """
     if not isinstance(raw, dict):
-        if report is not None:
-            report.invalid_cookie_records += 1
         return None
     name, value = raw.get("name"), raw.get("value")
-    if not isinstance(name, str) or not name or not isinstance(value, str):
-        if report is not None:
-            report.invalid_cookie_records += 1
+    if not isinstance(name, str) or not name or len(name) > 256 or not isinstance(value, str) or len(value) > 8192:
         return None
-    expires = _unix_seconds(raw.get("expires") if raw.get("expires") is not None else raw.get("expirationDate"))
+    if any(ch in name for ch in "=;, \t\r\n") or any(ch in value for ch in ";\r\n"):
+        return None
+    domain_raw = raw.get("domain") if raw.get("domain") is not None else raw.get("host")
+    if not isinstance(domain_raw, str) or not domain_raw.strip():
+        return None  # never guess which website a cookie belongs to
+    domain_raw = domain_raw.strip().lower()
+    bare = domain_raw.lstrip(".")
+    if not bare or not _DOMAIN_RE.fullmatch(bare) or ".." in bare:
+        return None
+    host_only = raw.get("hostOnly")
+    if not isinstance(host_only, bool):
+        host_only = not domain_raw.startswith(".")
+    path = raw.get("path") if isinstance(raw.get("path"), str) and raw.get("path") else "/"
+    if not path.startswith("/"):
+        return None
     cookie: dict[str, Any] = {
         "name": name,
         "value": value,
-        "domain": str(raw.get("domain") or raw.get("host") or ".tiktok.com"),
-        "path": str(raw.get("path") or "/"),
+        "domain": bare if host_only else "." + bare,
+        "path": path,
+        "hostOnly": host_only,
     }
-    if expires is not None and expires > 0:
-        cookie["expires"] = expires
-    for key in ("httpOnly", "secure"):
-        if key in raw:
-            cookie[key] = bool(raw[key])
+    is_session = raw.get("session") is True
+    expires = None
+    if not is_session:
+        expires = _unix_seconds(raw.get("expires") if raw.get("expires") is not None else raw.get("expirationDate"))
+    if expires is None:
+        cookie["session"] = True
+    else:
+        cookie["session"] = False
+        cookie["expires"] = int(expires)
+    cookie["secure"] = bool(raw.get("secure", False))
+    cookie["httpOnly"] = bool(raw.get("httpOnly", False))
     same_site = raw.get("sameSite")
     if isinstance(same_site, str):
         mapped = SAMESITE_MAP.get(same_site.strip().lower())
-        if mapped:
+        # Chromium rejects SameSite=None without Secure; leave it unspecified.
+        if mapped and not (mapped == "None" and not cookie["secure"]):
             cookie["sameSite"] = mapped
     return cookie
 
 
-def _normalize_cookie_list(value: Any, report: ScanReport | None = None) -> list[dict[str, Any]] | None:
-    if not isinstance(value, list):
-        return None
-    valid: list[dict[str, Any]] = []
-    for item in value:
-        cookie = _normalize_cookie(item, report)
-        if cookie is not None:
-            valid.append(cookie)
-    return valid or None
+def cookie_identity(cookie: dict[str, Any]) -> tuple[str, str, str, bool]:
+    """Browser identity of a cookie: name + host-or-domain + path."""
+    return (cookie["name"], cookie["domain"].lstrip("."), cookie["path"], bool(cookie.get("hostOnly")))
 
 
-def _meta(data: dict[str, Any], *keys: str) -> Any:
-    for key in keys:
-        value = data.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    return None
+def _expired(cookie: dict[str, Any], now: float) -> bool:
+    return not cookie.get("session") and isinstance(cookie.get("expires"), int) and cookie["expires"] <= now
 
+
+def _sid_from_guard(value: str) -> str:
+    return unquote(value).split("|", 1)[0].strip()
+
+
+def parse_multi_sids(value: str) -> list[tuple[str, str]]:
+    """``uid:sid|uid:sid`` (URL-encoded or not) -> [(uid, sid)]."""
+    pairs = []
+    for part in unquote(value or "").split("|"):
+        if ":" in part:
+            uid, sid = part.split(":", 1)
+            if uid.strip().isdigit() and sid.strip():
+                pairs.append((uid.strip(), sid.strip()))
+    return pairs
+
+
+def fingerprint(session_value: str) -> str:
+    return hashlib.sha256(session_value.encode("utf-8")).hexdigest()
+
+
+# ------------------------------------------------------------- JSON structure
 
 def _looks_like_cookie_list(value: Any) -> bool:
     if not isinstance(value, list) or not value:
         return False
-    hits = 0
-    for item in value:
-        if isinstance(item, dict) and isinstance(item.get("name"), str) and isinstance(item.get("value"), str):
-            hits += 1
+    hits = sum(1 for i in value if isinstance(i, dict) and isinstance(i.get("name"), str) and "value" in i)
     return hits > 0 and hits * 2 >= len(value)
 
 
-_SESSION_MAP_SKIP_KEYS = {
-    "user_agent", "userAgent", "user-agent", "proxy", "proxy_url", "name",
-    "username", "account", "account_name", "email", "password",
+_META_KEYS = {
+    "user_agent", "userAgent", "user-agent", "proxy", "proxy_url", "name", "username",
+    "account", "account_name", "email", "password", "id", "label", "profile", "notes",
 }
 
 
 def _looks_like_session_map(node: Any) -> bool:
-    return (
-        isinstance(node, dict)
-        and isinstance(node.get("sessionid"), str)
-        and bool(node.get("sessionid"))
-        and not any(_looks_like_cookie_list(v) for v in node.values())
-    )
+    return (isinstance(node, dict) and isinstance(node.get("sessionid"), str) and bool(node["sessionid"])
+            and not any(isinstance(v, (list, dict)) for v in node.values()))
 
 
 def _session_map_cookies(node: dict[str, Any]) -> list[dict[str, Any]]:
-    cookies: list[dict[str, Any]] = []
+    out = []
     for key, value in node.items():
-        if (not isinstance(key, str) or key in _SESSION_MAP_SKIP_KEYS
-                or not isinstance(value, str) or not value
-                or not re.fullmatch(r"[A-Za-z0-9_.\-]{1,100}", key)):
-            continue
-        cookies.append({"name": key, "value": value, "domain": ".tiktok.com", "path": "/"})
-    return cookies
+        if (isinstance(key, str) and key not in _META_KEYS and isinstance(value, str) and value
+                and re.fullmatch(r"[A-Za-z0-9_.\-]{1,100}", key)):
+            out.append({"name": key, "value": value, "domain": ".tiktok.com", "path": "/", "hostOnly": False})
+    return out
 
 
-def _cookie_jars(data: Any) -> Iterable[tuple[int, list[dict[str, Any]], dict[str, Any]]]:
-    """Yield (index, raw cookie list, metadata) for supported export shapes.
+def cookie_collections(data: Any) -> Iterable[tuple[int, list[Any], dict[str, Any]]]:
+    """Yield (index, raw cookie list, owning object) for each separate collection.
 
-    Exporters use many wrappers: a bare cookie array, ``{"cookies": [...]}``,
-    ``{"accounts": [{"cookies": [...]}]}``, nested ``data/results`` wrappers,
-    or one JSON file containing several account objects. This walks the JSON
-    and treats every list of cookie-shaped dicts as one independent jar.
+    Every list of cookie-shaped objects is one collection. Collections are never
+    merged with each other and a collection is never split.
     """
     counter = [0]
 
-    def emit(node: Any, meta: dict[str, Any]) -> Iterable[tuple[int, list[dict[str, Any]], dict[str, Any]]]:
-        idx = counter[0]
-        counter[0] += 1
-        yield idx, node, meta
-
-    def rec(node: Any, meta: dict[str, Any], depth: int) -> Iterable[tuple[int, list[dict[str, Any]], dict[str, Any]]]:
-        if depth > 8:
+    def rec(node: Any, owner: dict[str, Any], depth: int):
+        if depth > MAX_JSON_DEPTH:
             return
         if _looks_like_cookie_list(node):
-            yield from emit(node, meta)
+            idx = counter[0]; counter[0] += 1
+            yield idx, node, owner
             return
         if isinstance(node, dict):
-            if (isinstance(node.get("name"), str) and isinstance(node.get("value"), str)
-                    and any(k in node for k in ("domain", "path", "expires", "expirationDate", "host"))):
-                yield from emit([node], meta)
+            if depth == 0 and isinstance(node.get("name"), str) and "value" in node and ("domain" in node or "host" in node):
+                idx = counter[0]; counter[0] += 1
+                yield idx, [node], {}
                 return
             if _looks_like_session_map(node):
-                yield from emit(_session_map_cookies(node), node)
+                idx = counter[0]; counter[0] += 1
+                yield idx, _session_map_cookies(node), node
                 return
             for value in node.values():
                 yield from rec(value, node, depth + 1)
         elif isinstance(node, list):
             for item in node:
-                yield from rec(item, meta, depth + 1)
+                yield from rec(item, owner, depth + 1)
 
     yield from rec(data, {}, 0)
 
 
-def _session_cookie(cookies: list[dict[str, Any]]) -> dict[str, Any] | None:
-    return next((c for c in cookies if _is_tiktok_cookie(c) and c.get("name") == "sessionid" and c.get("value")), None)
+def _meta(owner: dict[str, Any], *keys: str) -> str | None:
+    for key in keys:
+        v = owner.get(key)
+        if isinstance(v, str) and v.strip():
+            return v.strip()[:200]
+    return None
 
 
-def _expired(cookie: dict[str, Any] | None) -> bool:
-    if not cookie:
-        return False
-    expires = cookie.get("expires")
-    return isinstance(expires, int) and expires > 0 and expires <= int(time.time())
+# --------------------------------------------------------------- the analysis
+
+def analyze_collection(name: str, index: int, raw_cookies: list[Any], owner: dict[str, Any],
+                       report: ScanReport, seen: dict[str, str], now: float | None = None) -> None:
+    now = time.time() if now is None else now
+    label = f"{name} (collection {index + 1})"
+    report.cookie_collections_found += 1
+    if len(raw_cookies) > MAX_COOKIES_PER_COLLECTION:
+        report.errors.append(f"{label}: more than {MAX_COOKIES_PER_COLLECTION} cookies; skipped")
+        return
+    unique: dict[tuple, dict[str, Any]] = {}
+    conflicting_ids: set[tuple] = set()
+    for raw in raw_cookies:
+        c = normalize_cookie(raw)
+        if c is None:
+            report.invalid_cookie_records += 1
+            continue
+        report.cookie_records_found += 1
+        report.domains.add(c["domain"].lstrip("."))
+        key = cookie_identity(c)
+        if key in unique:
+            report.duplicate_cookie_records += 1
+            if unique[key]["value"] != c["value"]:
+                conflicting_ids.add(key)
+            continue
+        unique[key] = c
+    cookies = list(unique.values())
+    tiktok = [c for c in cookies if is_tiktok_domain(c["domain"])]
+    report.tiktok_cookie_records += sum(1 for _ in tiktok)
+    report.non_tiktok_cookie_records += len(cookies) - len(tiktok)
+    report.sessionid_cookie_records += sum(1 for c in tiktok if c["name"] == "sessionid")
+    report.sessionid_ss_cookie_records += sum(1 for c in tiktok if c["name"] == "sessionid_ss")
+    if not tiktok:
+        return
+
+    def values(n: str) -> set[str]:
+        return {c["value"] for c in tiktok if c["name"] == n and c["value"]}
+
+    multi = [p for v in values("multi_sids") for p in parse_multi_sids(v)]
+    multi_uids = {uid for uid, _ in multi}
+    report.multi_sids_user_ids += len(multi_uids)
+    session_tokens: set[str] = set()
+    for n in SESSION_TOKEN_COOKIES:
+        session_tokens |= values(n)
+    session_tokens |= {_sid_from_guard(v) for v in values("sid_guard") if _sid_from_guard(v)}
+    sessionids = values("sessionid")
+    tk_count = len(tiktok)
+
+    def reject(reason: str, detail: str) -> None:
+        report.rejected.append(RejectedCollection(name, index, reason, detail, tk_count))
+
+    if len(session_tokens) > 1 or len(values("uid_tt")) > 1 or any(k[0] in AUTH_COOKIE_NAMES for k in conflicting_ids):
+        reject("ambiguous", f"contains {max(len(session_tokens), 2)} different TikTok session tokens in one cookie collection; "
+                            "AutoTok cannot tell which cookies belong to which login, so no profile is proposed")
+        return
+    if not sessionids:
+        if session_tokens or multi:
+            have = sorted({c["name"] for c in tiktok if c["name"] in AUTH_COOKIE_NAMES})
+            reject("incomplete", f"no sessionid cookie (found: {', '.join(have) or 'none'}); missing cookies are never invented")
+        return
+    sid = next(iter(sessionids))
+    sid_cookie = next(c for c in tiktok if c["name"] == "sessionid")
+    if _expired(sid_cookie, now):
+        reject("expired", "sessionid expired before this import; the account needs a fresh login")
+        return
+    fp = fingerprint(sid)
+    if fp in seen:
+        report.duplicate_sessions += 1
+        reject("duplicate", f"same login as {seen[fp]}; counted once")
+        return
+    seen[fp] = label
+
+    usable = [c for c in tiktok if not _expired(c, now)]
+    report.expired_cookie_records += len(tiktok) - len(usable)
+    warnings: list[str] = []
+    if len(usable) > MAX_IMPORTED_COOKIES_PER_SESSION:
+        usable = [c for c in usable if c["name"] in AUTH_COOKIE_NAMES] + \
+                 [c for c in usable if c["name"] not in AUTH_COOKIE_NAMES][: MAX_IMPORTED_COOKIES_PER_SESSION]
+        usable = usable[:MAX_IMPORTED_COOKIES_PER_SESSION]
+        warnings.append(f"only the first {MAX_IMPORTED_COOKIES_PER_SESSION} TikTok cookies are imported")
+    expected_uid = next((uid for uid, s in multi if s == sid), None)
+    if len(multi_uids) > 1:
+        warnings.append(f"multi_sids lists {len(multi_uids)} TikTok user ids, but this collection holds only one "
+                        "usable login session; only that one is imported")
+    if not expected_uid:
+        warnings.append("the TikTok user id for this session could not be determined from the cookies; "
+                        "login can be confirmed but identity cannot be compared")
+    if len(cookies) - len(tiktok):
+        warnings.append(f"{len(cookies) - len(tiktok)} cookies for other websites are not imported")
+    report.candidates.append(SessionCandidate(
+        source_file=name, source_index=index, cookies=usable, session_fingerprint=fp,
+        expected_uid=expected_uid,
+        user_agent=_meta(owner, "user_agent", "userAgent", "user-agent"),
+        proxy=_meta(owner, "proxy", "proxy_url"),
+        account_hint=_meta(owner, "username", "account", "account_name", "name", "label"),
+        tiktok_cookie_count=len(usable),
+        auth_cookie_names=sorted({c["name"] for c in usable if c["name"] in AUTH_COOKIE_NAMES}),
+        non_tiktok_cookie_count=len(cookies) - len(tiktok),
+        multi_sids_user_count=len(multi_uids),
+        warnings=warnings,
+    ))
 
 
-def _fingerprint(session_value: str) -> str:
-    return hashlib.sha256(session_value.encode("utf-8")).hexdigest()
-
-
-def _inspect_json(name: str, raw: bytes, report: ScanReport, seen_sessions: set[str]) -> None:
-    if len(raw) > MAX_JSON_BYTES:
-        report.errors.append(f"{name}: JSON file exceeds the 10 MB limit")
+def inspect_json(name: str, raw: bytes, report: ScanReport, seen: dict[str, str], now: float | None = None) -> None:
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        report.errors.append(f"{name}: not valid UTF-8 text; skipped")
         return
     try:
-        data = json.loads(raw.decode("utf-8-sig"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        report.errors.append(f"{name}: invalid UTF-8 JSON")
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        report.errors.append(f"{name}: malformed JSON at line {exc.lineno}, column {exc.colno}; skipped")
         return
+    except RecursionError:
+        report.errors.append(f"{name}: JSON is nested too deeply; skipped")
+        return
+    report.json_files_parsed += 1
     found = False
-    for index, raw_cookies, meta in _cookie_jars(data):
+    for index, raw_cookies, owner in cookie_collections(data):
         found = True
-        if len(raw_cookies) > MAX_COOKIES_PER_SESSION:
-            report.errors.append(f"{name}: cookie collection exceeds the per-session limit")
-            continue
-        cookies = _normalize_cookie_list(raw_cookies, report)
-        if not cookies:
-            continue
-        if len(cookies) > MAX_COOKIES_PER_SESSION:
-            report.errors.append(f"{name}: cookie collection exceeds the per-session limit")
-            continue
-        report.cookie_records_found += len(cookies)
-        tiktok = [c for c in cookies if _is_tiktok_cookie(c)]
-        report.tiktok_cookie_records += len(tiktok)
-        report.non_tiktok_cookie_records += len(cookies) - len(tiktok)
-        seen_keys: set[tuple[str, str, str]] = set()
-        for c in cookies:
-            key = (str(c.get("name", "")), str(c.get("domain", "")), str(c.get("path", "/")))
-            if key in seen_keys:
-                report.duplicate_cookie_records += 1
-            seen_keys.add(key)
-        session_cookies = [c for c in tiktok if c.get("name") == "sessionid" and c.get("value")]
-        if not session_cookies:
-            if tiktok:
-                report.errors.append(f"{name}: TikTok cookies found, but no independently usable sessionid was found")
-            continue
-        datacenter_cookies = [c for c in tiktok if c.get("name") == "tt-target-idc" and c.get("value")]
-        seen_values: set[str] = set()
-        for session in session_cookies:
-            session_value = str(session.get("value"))
-            local_fingerprint = _fingerprint(session_value)
-            if local_fingerprint in seen_values:
-                continue
-            seen_values.add(local_fingerprint)
-            session_expired = _expired(session)
-            warnings = ["sessionid expiry is in the past; the account will likely require login"] if session_expired else []
-            fingerprint = local_fingerprint
-            if fingerprint in seen_sessions:
-                report.duplicate_sessions += 1
-                report.errors.append(f"{name}: duplicate TikTok session already found in this ZIP")
-                continue
-            seen_sessions.add(fingerprint)
-            report.candidates.append(SessionCandidate(
-                source_file=name,
-                source_index=index,
-                cookies=[session] + datacenter_cookies,
-                user_agent=_meta(meta, "user_agent", "userAgent", "user-agent"),
-                proxy=_meta(meta, "proxy", "proxy_url"),
-                account_hint=_meta(meta, "name", "username", "account", "account_name"),
-                has_sessionid=True,
-                tiktok_cookie_count=len(tiktok),
-                session_fingerprint=fingerprint,
-                session_expired=session_expired,
-                warnings=warnings,
-            ))
+        analyze_collection(name, index, raw_cookies, owner, report, seen, now)
     if not found:
         report.files_ignored.append(name)
 
 
-def scan_zip_bytes(blob: bytes) -> ScanReport:
+# --------------------------------------------------------------------- ZIP IO
+
+def _safe_member_name(name: str) -> bool:
+    if not name or "\\" in name or "\x00" in name or name.startswith("/") or re.match(r"^[A-Za-z]:", name):
+        return False
+    return not any(part in ("", ".", "..") for part in PurePosixPath(name).parts)
+
+
+def _read_capped(archive: zipfile.ZipFile, info: zipfile.ZipInfo, cap: int) -> bytes:
+    with archive.open(info) as fh:
+        data = fh.read(cap + 1)
+    if len(data) > cap:
+        raise ImportArchiveError(f"{info.filename}: entry is larger than its header claims; nothing was imported")
+    return data
+
+
+def scan_zip_bytes(blob: bytes, now: float | None = None) -> ScanReport:
     if not isinstance(blob, (bytes, bytearray)) or not blob:
         raise ImportArchiveError("The uploaded ZIP is empty.")
     if len(blob) > MAX_ARCHIVE_BYTES:
@@ -327,91 +434,119 @@ def scan_zip_bytes(blob: bytes) -> ScanReport:
     except (zipfile.BadZipFile, OSError):
         raise ImportArchiveError("The uploaded file is not a valid ZIP archive.") from None
     report = ScanReport()
-    infos = archive.infolist()
-    if len(infos) > MAX_FILES:
-        raise ImportArchiveError("ZIP contains too many files (maximum 500).")
-    total = 0
-    forced_infos = []
-    text_infos = []
-    for info in infos:
-        if info.is_dir():
-            continue
-        if not _safe_member_name(info.filename):
-            raise ImportArchiveError("ZIP contains an unsafe path; nothing was extracted.")
-        mode = (info.external_attr >> 16) & 0xFFFF
-        if stat.S_ISLNK(mode):
-            raise ImportArchiveError("ZIP contains a symbolic link; nothing was extracted.")
-        total += info.file_size
-        if total > MAX_TOTAL_UNCOMPRESSED:
-            raise ImportArchiveError("ZIP expands beyond the 100 MB safety limit.")
-        if info.file_size and info.compress_size == 0:
-            raise ImportArchiveError("ZIP contains an invalid compressed entry.")
-        if info.file_size > 1024 * 1024 and info.compress_size and info.file_size / info.compress_size > 200:
-            raise ImportArchiveError("ZIP compression ratio exceeds the safety limit.")
-        lower_name = info.filename.lower()
-        if lower_name.endswith(".json"):
-            forced_infos.append(info)
-        elif _maybe_text_export(info.filename):
-            text_infos.append(info)
-
-    seen_sessions: set[str] = set()
-    for info in forced_infos:
-        report.json_files_found += 1
-        try:
-            raw = archive.read(info)
-        except (RuntimeError, zipfile.BadZipFile, OSError):
-            report.errors.append(f"{info.filename}: could not read JSON entry (possibly encrypted or corrupt)")
-            continue
-        _inspect_json(info.filename, raw, report, seen_sessions)
-    for info in text_infos:
-        try:
-            raw = archive.read(info)
-        except (RuntimeError, zipfile.BadZipFile, OSError):
-            continue
-        if raw.lstrip()[:1] not in (b"{", b"["):
-            continue
-        report.json_files_found += 1
-        _inspect_json(info.filename, raw, report, seen_sessions)
+    with archive:
+        infos = archive.infolist()
+        if len(infos) > MAX_FILES:
+            raise ImportArchiveError(f"ZIP contains too many entries (maximum {MAX_FILES}).")
+        total = 0
+        names_seen: set[str] = set()
+        json_infos: list[zipfile.ZipInfo] = []
+        for info in infos:
+            folded = info.filename.rstrip("/").casefold()
+            if folded in names_seen:
+                raise ImportArchiveError(f"ZIP contains the path '{info.filename}' twice; nothing was imported.")
+            names_seen.add(folded)
+            if info.is_dir():
+                continue
+            if not _safe_member_name(info.filename):
+                raise ImportArchiveError("ZIP contains an unsafe path (absolute or '..'); nothing was imported.")
+            if stat.S_ISLNK((info.external_attr >> 16) & 0xFFFF):
+                raise ImportArchiveError("ZIP contains a symbolic link; nothing was imported.")
+            total += info.file_size
+            if total > MAX_TOTAL_UNCOMPRESSED:
+                raise ImportArchiveError("ZIP expands beyond the 100 MB safety limit.")
+            if info.file_size and info.compress_size == 0:
+                raise ImportArchiveError("ZIP contains an invalid compressed entry.")
+            if info.file_size > 65536 and info.file_size / max(info.compress_size, 1) > MAX_COMPRESSION_RATIO:
+                raise ImportArchiveError("ZIP compression ratio exceeds the safety limit (possible ZIP bomb).")
+            lower = info.filename.lower()
+            base = PurePosixPath(lower).name
+            if base.startswith("._") or "__macosx/" in lower:
+                continue
+            if info.flag_bits & 0x1:
+                report.errors.append(f"{info.filename}: entry is password-protected/encrypted; skipped")
+                continue
+            if lower.endswith(".json") or lower.endswith(".txt") or "." not in base:
+                json_infos.append(info)
+        seen: dict[str, str] = {}
+        for info in json_infos:
+            if info.file_size > MAX_JSON_BYTES:
+                report.errors.append(f"{info.filename}: larger than the 10 MB per-file limit; skipped")
+                continue
+            try:
+                raw = _read_capped(archive, info, MAX_JSON_BYTES)
+            except ImportArchiveError:
+                raise
+            except (RuntimeError, zipfile.BadZipFile, OSError, NotImplementedError):
+                report.errors.append(f"{info.filename}: could not be read (corrupt or unsupported compression); skipped")
+                continue
+            if not info.filename.lower().endswith(".json") and raw.lstrip()[:1] not in (b"{", b"["):
+                continue
+            report.json_files_found += 1
+            inspect_json(info.filename, raw, report, seen, now)
     if report.json_files_found == 0:
         report.errors.append("No JSON files were found in the ZIP archive.")
+    report.notes.append("Only website cookies are imported. Browser extensions, local storage and IndexedDB "
+                        "are not in a cookie export and are not migrated.")
     return report
 
 
+# ------------------------------------------------------------------ naming
+
 def next_numeric_profile_names(existing_names: set[str], count: int) -> list[str]:
-    """Allocate lowest available positive integer names without overwriting."""
+    """Lowest unused positive integers, never reusing an existing name."""
     used = {str(n).strip() for n in existing_names}
     result: list[str] = []
     candidate = 1
     while len(result) < max(0, count):
-        value = str(candidate)
-        if value not in used:
-            result.append(value)
-            used.add(value)
+        if str(candidate) not in used:
+            result.append(str(candidate))
+            used.add(str(candidate))
         candidate += 1
     return result
 
 
+def mask_uid(uid: str | None) -> str | None:
+    return f"…{uid[-4:]}" if uid else None
+
+
 def public_report(report: ScanReport) -> dict[str, Any]:
-    """Safe response: never return cookie values or raw account secrets."""
+    """Frontend-safe summary. Contains no cookie values or session ids."""
     return {
         "json_files_found": report.json_files_found,
+        "json_files_parsed": report.json_files_parsed,
+        "cookie_collections_found": report.cookie_collections_found,
         "cookie_records_found": report.cookie_records_found,
+        "domain_count": len(report.domains),
         "tiktok_cookie_records": report.tiktok_cookie_records,
         "non_tiktok_cookie_records": report.non_tiktok_cookie_records,
         "invalid_cookie_records": report.invalid_cookie_records,
         "duplicate_cookie_records": report.duplicate_cookie_records,
+        "expired_cookie_records": report.expired_cookie_records,
+        "sessionid_cookie_records": report.sessionid_cookie_records,
+        "sessionid_ss_cookie_records": report.sessionid_ss_cookie_records,
+        "multi_sids_user_ids": report.multi_sids_user_ids,
         "duplicate_sessions": report.duplicate_sessions,
         "independent_session_candidates": len(report.candidates),
         "candidates": [{
             "source_file": c.source_file,
             "source_index": c.source_index,
             "account_hint": c.account_hint,
-            "has_sessionid": c.has_sessionid,
+            "has_sessionid": True,
             "tiktok_cookie_count": c.tiktok_cookie_count,
-            "session_expired": c.session_expired,
-            "status": "expired_session_candidate_requires_login" if c.session_expired else "session_candidate_requires_login_verification",
+            "auth_cookie_names": c.auth_cookie_names,
+            "non_tiktok_cookie_count": c.non_tiktok_cookie_count,
+            "expected_uid_hint": mask_uid(c.expected_uid),
+            "multi_sids_user_count": c.multi_sids_user_count,
+            "session_expired": False,
+            "status": "ready_to_import",
             "warnings": c.warnings,
         } for c in report.candidates],
+        "rejected": [{
+            "source_file": r.source_file, "source_index": r.source_index,
+            "reason": r.reason, "detail": r.detail, "tiktok_cookie_count": r.tiktok_cookie_count,
+        } for r in report.rejected],
         "files_ignored": report.files_ignored,
         "errors": report.errors,
+        "notes": report.notes,
     }

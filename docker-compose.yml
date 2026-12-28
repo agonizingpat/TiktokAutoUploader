@@ -51,6 +51,8 @@ services:
       - STEEL_BASE_URL=${STEEL_BASE_URL:-}
     volumes:
       - ./data:/data
+      # Proton credentials for on-demand VPN config generation (vpn_pool).
+      - ${AUTOTOK_AGENT_DIR:-/root/.config/autotok-agent}:/run/autotok-agent:ro
     # cwd on the volume so 1.x session files in data/CookiesDir are migrated.
     working_dir: /data
     ports:

@@ -1,8 +1,11 @@
+import type { Account as VpnAccount } from "../api/client";
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
-import { Trash2, RefreshCcw, LogIn, Download, Globe, ShieldCheck, MonitorPlay, Square, Plus, Upload } from "lucide-react";
-import { Account, Accounts, Proxies, errorMessage, type ZipImportPreview, type ZipImportResult } from "../api/client";
+import { Trash2, RefreshCcw, LogIn, Download, Globe, ShieldCheck, MonitorPlay, Square, Plus } from "lucide-react";
+import { Account, Accounts, Proxies, errorMessage } from "../api/client";
+import ZipImport from "../components/ZipImport";
+import LoginStatusChip, { isVerifying } from "../components/LoginStatusChip";
 
 function ProxyCell({ account }: { account: Account }) {
   const qc = useQueryClient();
@@ -76,7 +79,9 @@ function ProxyCell({ account }: { account: Account }) {
 
 export default function AccountsPage() {
   const qc = useQueryClient();
-  const { data, isLoading } = useQuery({ queryKey: ["accounts"], queryFn: Accounts.list });
+  const { data, isLoading } = useQuery({ queryKey: ["accounts"], queryFn: Accounts.list,
+    refetchInterval: q => (q.state.data ?? []).some(x => isVerifying(x)) ? 3000 : false,
+  });
   const { data: browserData } = useQuery({
     queryKey: ["browser-profiles"], queryFn: Accounts.browserProfiles, refetchInterval: 3000,
   });
@@ -88,57 +93,6 @@ export default function AccountsPage() {
   const [accountName, setAccountName] = useState("");
   const [profileName, setProfileName] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const zipInputRef = useRef<HTMLInputElement>(null);
-  const [zipFile, setZipFile] = useState<File | null>(null);
-  const [zipPreview, setZipPreview] = useState<ZipImportPreview | null>(null);
-  const [zipResult, setZipResult] = useState<ZipImportResult | null>(null);
-  const [zipDragging, setZipDragging] = useState(false);
-
-  const previewZipMut = useMutation({
-    mutationFn: (file: File) => Accounts.importZipPreview(file),
-    onSuccess: (preview) => {
-      setZipPreview(preview);
-      setZipResult(null);
-      setImportNote(`ZIP scan found ${preview.report.independent_session_candidates} usable session candidate(s). Review the preview before importing.`);
-    },
-    onError: (e) => {
-      setZipPreview(null);
-      setImportNote(`ZIP scan failed: ${errorMessage(e)}`);
-    },
-  });
-
-  const commitZipMut = useMutation({
-    mutationFn: () => {
-      if (!zipFile) throw new Error("Select a ZIP file first.");
-      return Accounts.importZipCommit(zipFile);
-    },
-    onSuccess: (result) => {
-      setZipResult(result);
-      setZipPreview(null);
-      setZipFile(null);
-      if (zipInputRef.current) zipInputRef.current.value = "";
-      qc.invalidateQueries({ queryKey: ["accounts"] });
-      setImportNote(`ZIP import finished: ${result.imported_count} account(s) imported, ${result.failed_count} failed.`);
-    },
-    onError: (e) => setImportNote(`ZIP import failed: ${errorMessage(e)}`),
-  });
-
-  const selectZipFile = (file: File | null | undefined) => {
-    if (!file) return;
-    if (!file.name.toLowerCase().endsWith(".zip")) {
-      setImportNote("Please select a .zip file.");
-      return;
-    }
-    if (file.size > 25 * 1024 * 1024) {
-      setImportNote("The ZIP file is too large (maximum 25 MB).");
-      return;
-    }
-    setZipFile(file);
-    setZipResult(null);
-    setZipPreview(null);
-    previewZipMut.mutate(file);
-  };
-
   const jsonImportMut = useMutation({
     mutationFn: async (file: File) => {
       if (!file.name.toLowerCase().endsWith(".json")) {
@@ -154,10 +108,11 @@ export default function AccountsPage() {
       if (Array.isArray(payload) && !accountName.trim()) {
         throw new Error("Enter an account name before importing a cookie array.");
       }
-      return Accounts.importJson(payload, Array.isArray(payload) ? accountName.trim() : undefined);
+      return Accounts.importJson(payload, Array.isArray(payload) ? accountName.trim() : undefined, file.name);
     },
     onSuccess: (account) => {
       setImportNote(`Successfully imported account: ${account.username}`);
+      qc.invalidateQueries({ queryKey: ["account-groups"] });
       qc.invalidateQueries({ queryKey: ["accounts"] });
     },
     onError: (e) => setImportNote(`Import failed: ${errorMessage(e)}`),
@@ -180,6 +135,7 @@ export default function AccountsPage() {
     },
     onSuccess: (account) => {
       setImportNote(`Successfully imported account: ${account.username}`);
+      qc.invalidateQueries({ queryKey: ["account-groups"] });
       setJsonText("");
       qc.invalidateQueries({ queryKey: ["accounts"] });
     },
@@ -304,13 +260,54 @@ export default function AccountsPage() {
     });
   }, [browserData, data]);
 
+  // Real check: opens the profile's own browser and asks TikTok who is logged in.
   const checkMut = useMutation({
-    mutationFn: (id: number) => Accounts.check(id),
+    mutationFn: (id: number) => Accounts.verifyLogin(id),
     onSuccess: (r, id) => {
-      setCheckNote(n => ({ ...n, [id]: r.valid ? "session OK" : "session rejected" }));
+      setCheckNote(n => ({ ...n, [id]: r.queued ? "checking login in its browser…" : `status: ${r.login_status.replace(/_/g, " ")}` }));
       qc.invalidateQueries({ queryKey: ["accounts"] });
     },
     onError: (e, id) => setCheckNote(n => ({ ...n, [id]: errorMessage(e) })),
+  });
+
+  const checkAllMut = useMutation({
+    mutationFn: () => Accounts.verifyAll(),
+    onSuccess: r => {
+      setImportNote(`Checking ${r.queued} profile(s) in their own browsers, one at a time`
+        + (r.no_session ? ` · ${r.no_session} have no saved session (manual login required)` : "")
+        + (r.already_running ? ` · ${r.already_running} already being checked` : ""));
+      qc.invalidateQueries({ queryKey: ["accounts"] });
+    },
+    onError: e => setImportNote(errorMessage(e)),
+  });
+
+  const vpnCheckMut = useMutation({
+    mutationFn: (id: number) => Accounts.vpnStatus(id),
+    onSuccess: (r, id) => {
+      setBrowserNote(n => ({ ...n, [id]: r.vpn_ip ? `VPN exit IP ${r.vpn_ip} (${r.vpn_status})` : (r.error || r.detail) }));
+      qc.invalidateQueries({ queryKey: ["accounts"] });
+    },
+    onError: (e, id) => setBrowserNote(n => ({ ...n, [id]: errorMessage(e) })),
+  });
+
+  const backfillMut = useMutation({
+    mutationFn: () => Accounts.vpnBackfill(),
+    onSuccess: r => {
+      setImportNote(`VPN for existing profiles: ${r.assigned.length} assigned`
+        + (r.failed.length ? ` · ${r.failed.length} still without a VPN (see Activity for the reason)` : "")
+        + ` · ${r.checked} checked`);
+      qc.invalidateQueries({ queryKey: ["accounts"] });
+    },
+    onError: e => setImportNote(errorMessage(e)),
+  });
+
+  const newVpnMut = useMutation({
+    mutationFn: (id: number) => Accounts.newUsaVpn(id),
+    onSuccess: (_r, id) => {
+      setBrowserNote(n => ({ ...n, [id]: "new USA Proton IP assigned — open the profile to use it" }));
+      qc.invalidateQueries({ queryKey: ["accounts"] });
+    },
+    onError: (e, id) => setBrowserNote(n => ({ ...n, [id]: errorMessage(e) })),
   });
 
   return (
@@ -364,6 +361,14 @@ export default function AccountsPage() {
           >
             {importMut.isPending ? "Scanning…" : "Scan saved sessions"}
           </button>
+          <button className="btn-secondary" onClick={() => checkAllMut.mutate()} disabled={checkAllMut.isPending}>
+            <ShieldCheck size={16} />
+            {checkAllMut.isPending ? "Starting…" : "Check all logins"}
+          </button>
+          <button className="btn-secondary" onClick={() => backfillMut.mutate()} disabled={backfillMut.isPending}>
+            <Globe size={16} />
+            {backfillMut.isPending ? "Assigning…" : "Give all profiles a USA VPN"}
+          </button>
           <Link to="/login" className="btn-primary">
             <LogIn size={16} />
             Add via browser
@@ -401,90 +406,12 @@ export default function AccountsPage() {
         </div>
       )}
 
-      <div
-        className={`card p-4 space-y-3 border ${zipDragging ? "border-brand-500 bg-brand-50/40" : "border-slate-200"}`}
-        onDragOver={e => { e.preventDefault(); setZipDragging(true); }}
-        onDragLeave={() => setZipDragging(false)}
-        onDrop={e => { e.preventDefault(); setZipDragging(false); selectZipFile(e.dataTransfer.files?.[0]); }}
-      >
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <h3 className="font-semibold">Import ZIP of TikTok cookies</h3>
-            <p className="text-sm text-slate-500 mt-1">Select or drop one ZIP containing exported TikTok cookie JSON files. AutoTok scans it, shows a preview, then creates numbered accounts after you confirm.</p>
-          </div>
-          <input
-            ref={zipInputRef}
-            type="file"
-            accept=".zip,application/zip"
-            className="hidden"
-            onChange={e => { selectZipFile(e.target.files?.[0]); e.currentTarget.value = ""; }}
-          />
-          <button
-            className="btn-secondary"
-            onClick={() => zipInputRef.current?.click()}
-            disabled={previewZipMut.isPending || commitZipMut.isPending}
-          >
-            <Upload size={16} />
-            {previewZipMut.isPending ? "Scanning…" : "Choose ZIP"}
-          </button>
+      <div className="card p-4 space-y-3">
+        <div>
+          <h3 className="font-semibold">Import TikTok accounts from ZIP or JSON</h3>
+          <p className="text-sm text-slate-500 mt-1">One independent TikTok login session = one separate browser profile, named 1, 2, 3… Drop a ZIP, or a JSON file that's already extracted.</p>
         </div>
-        <div className="rounded-md border border-dashed border-slate-300 px-3 py-4 text-center text-sm text-slate-500">
-          {zipDragging ? "Drop the ZIP here" : "Drag and drop a .zip file here, or use Choose ZIP"}
-        </div>
-        {zipFile && <div className="text-xs text-slate-500">Selected: {zipFile.name} ({Math.ceil(zipFile.size / 1024)} KB)</div>}
-        {zipPreview && (
-          <div className="space-y-2 text-sm">
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-xs">
-              <div className="rounded bg-slate-50 p-2"><div className="text-slate-500">JSON files</div><div className="font-semibold">{zipPreview.report.json_files_found}</div></div>
-              <div className="rounded bg-slate-50 p-2"><div className="text-slate-500">Usable sessions</div><div className="font-semibold">{zipPreview.report.independent_session_candidates}</div></div>
-              <div className="rounded bg-slate-50 p-2"><div className="text-slate-500">Duplicate sessions</div><div className="font-semibold">{zipPreview.report.duplicate_sessions}</div></div>
-              <div className="rounded bg-slate-50 p-2"><div className="text-slate-500">Ignored/rejected</div><div className="font-semibold">{zipPreview.report.files_ignored.length + zipPreview.report.errors.length}</div></div>
-            </div>
-            {zipPreview.report.candidates.length > 0 && (
-              <div className="rounded-md border border-slate-200 p-3">
-                <div className="font-medium mb-2">Accounts to create</div>
-                <div className="space-y-1">
-                  {zipPreview.report.candidates.map((c, i) => (
-                    <div key={`${c.source_file}-${c.source_index}`} className="flex justify-between gap-3 text-xs">
-                      <span className="truncate">
-                        {c.source_file}
-                        {c.session_expired && <span className="ml-2 rounded bg-amber-100 px-1.5 py-0.5 text-amber-800">expired session</span>}
-                      </span>
-                      <span className="font-mono">{zipPreview.proposed_names[i] ?? "?"}</span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-            {(zipPreview.report.errors.length > 0 || zipPreview.report.files_ignored.length > 0) && (
-              <div className="rounded-md bg-amber-50 p-3 text-xs text-amber-800 space-y-1">
-                {zipPreview.report.errors.slice(0, 8).map((e, i) => <div key={i}>{e}</div>)}
-                {zipPreview.report.errors.length > 8 && <div>…and {zipPreview.report.errors.length - 8} more issue(s)</div>}
-                {zipPreview.report.files_ignored.slice(0, 5).map((f, i) => <div key={`i${i}`}>Ignored: {f}</div>)}
-              </div>
-            )}
-            <div className="flex justify-end gap-2">
-              <button className="btn-secondary" onClick={() => { setZipPreview(null); setZipFile(null); if (zipInputRef.current) zipInputRef.current.value = ""; }} disabled={commitZipMut.isPending}>Cancel</button>
-              <button className="btn-primary" onClick={() => commitZipMut.mutate()} disabled={commitZipMut.isPending || zipPreview.report.independent_session_candidates === 0}>
-                {commitZipMut.isPending ? "Importing…" : `Import ${zipPreview.report.independent_session_candidates} account(s)`}
-              </button>
-            </div>
-          </div>
-        )}
-        {zipResult && (
-          <div className="rounded-md border border-slate-200 p-3 text-sm space-y-2">
-            <div className="font-medium">Import result: {zipResult.imported_count} created, {zipResult.failed_count} failed</div>
-            <div className="space-y-1 text-xs">
-              {zipResult.results.map((r, i) => (
-                <div key={i} className="flex justify-between gap-3">
-                  <span className="truncate">{r.source_file} → {r.username}</span>
-                  <span className={r.status === "imported" ? "text-emerald-700" : "text-rose-700"}>{r.status}{r.error ? `: ${r.error}` : ""}</span>
-                </div>
-              ))}
-            </div>
-            <div className="text-xs text-slate-500">Imported sessions are saved but still require login verification before use.</div>
-          </div>
-        )}
+        <ZipImport />
       </div>
 
       <div className="card p-4 space-y-3">
@@ -556,20 +483,12 @@ export default function AccountsPage() {
                   {a.display_name && <div className="text-xs text-slate-500">{a.display_name}</div>}
                 </td>
                 <td className="p-3">
-                  <span
-                    className={
-                      "chip " +
-                      (a.has_valid_session
-                        ? "bg-emerald-100 text-emerald-700"
-                        : "bg-amber-100 text-amber-700")
-                    }
-                  >
-                    {a.has_valid_session ? "valid" : "needs re-login"}
-                  </span>
+                  <LoginStatusChip account={a} />
                   {checkNote[a.id] && <div className="text-xs text-slate-500 mt-1">{checkNote[a.id]}</div>}
                 </td>
                 <td className="p-3">
                   <ProxyCell account={a} />
+                  <VpnInfo account={a} onCheck={() => vpnCheckMut.mutate(a.id)} checking={vpnCheckMut.isPending && vpnCheckMut.variables === a.id} />
                 </td>
                 <td className="p-3 text-slate-500">
                   {a.last_used_at ? new Date(a.last_used_at).toLocaleString() : "—"}
@@ -580,7 +499,15 @@ export default function AccountsPage() {
                     onClick={() => checkMut.mutate(a.id)}
                     disabled={checkMut.isPending && checkMut.variables === a.id}
                   >
-                    <ShieldCheck size={14} /> Check
+                    <ShieldCheck size={14} /> {checkMut.isPending && checkMut.variables === a.id ? "Checking…" : "Check login"}
+                  </button>
+                  <button
+                    className="inline-flex items-center gap-1 text-slate-600 text-xs font-medium"
+                    onClick={() => newVpnMut.mutate(a.id)}
+                    disabled={newVpnMut.isPending && newVpnMut.variables === a.id}
+                    title="Create a fresh USA Proton WireGuard config for this profile"
+                  >
+                    <Globe size={14} /> {newVpnMut.isPending && newVpnMut.variables === a.id ? "Getting IP…" : "New USA IP"}
                   </button>
                   <Link
                     to={`/login?username=${encodeURIComponent(a.username)}`}
@@ -623,6 +550,23 @@ export default function AccountsPage() {
           </tbody>
         </table>
       </div>
+    </div>
+  );
+}
+
+
+function VpnInfo({ account, onCheck, checking }: { account: VpnAccount; onCheck: () => void; checking: boolean }) {
+  if (!account.vpn_config_id) {
+    return <div className="text-xs text-amber-700 mt-1">No Proton VPN assigned — would use the machine's own IP</div>;
+  }
+  return (
+    <div className="text-xs mt-1 space-y-0.5">
+      <div className="text-slate-600">
+        VPN {account.vpn_status || "not started"}
+        {account.vpn_ip && <> · exit IP <span className="font-mono">{account.vpn_ip}</span></>}{" "}
+        <button className="text-brand-600 font-medium" onClick={onCheck} disabled={checking}>{checking ? "checking…" : "check IP"}</button>
+      </div>
+      {account.vpn_error && <div className="text-red-600">{account.vpn_error}</div>}
     </div>
   );
 }
