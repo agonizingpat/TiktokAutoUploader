@@ -78,12 +78,23 @@ def _host_source(client, destination: str) -> Path:
             return source / destination[len(dest):].lstrip("/")
     raise RuntimeError(f"manager has no host bind mount covering {destination}")
 
+def _remove_stage_entry(path: Path) -> None:
+    """Remove a staged file OR a stray directory Docker created for a missing bind source."""
+    try:
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
 def _cleanup_stage(client, account_id: int) -> None:
     try:
         stage = Path(f"/data/autotok/vpn_worker_mounts/{account_id}/account.json")
-        stage.unlink(missing_ok=True)
-        (stage.parent / "resolv.conf").unlink(missing_ok=True)
-        (stage.parent / "wg.conf").unlink(missing_ok=True)
+        _remove_stage_entry(stage)
+        _remove_stage_entry(stage.parent / "resolv.conf")
+        _remove_stage_entry(stage.parent / "wg.conf")
         stage.parent.rmdir()
     except Exception:
         pass
@@ -225,6 +236,10 @@ def open_profile(body: StartBody, authorization: str | None = Header(default=Non
     stage_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if stage_file.is_symlink() or stage_file.parent.is_symlink():
         raise HTTPException(400, "unsafe worker staging path")
+    # Docker creates missing bind sources as directories; clear strays so writes below succeed.
+    for stray in (stage_file, resolver_file, stage_file.parent / "wg.conf"):
+        if stray.is_dir() and not stray.is_symlink():
+            shutil.rmtree(stray)
     # Browser processes run without NET_ADMIN. Give them a private read-only
     # snapshot of their account JSON and own only their persistent profile.
     try:
