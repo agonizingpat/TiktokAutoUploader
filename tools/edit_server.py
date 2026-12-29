@@ -148,6 +148,7 @@ async def write_file(path: str, request: Request) -> dict:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(target.name + f".tmp-{os.getpid()}-{int(time.time()*1000)}")
     tmp.write_text(text, encoding="utf-8")
+    os.chmod(tmp, 0o644)  # containers run non-root; keep files world-readable
     os.replace(tmp, target)  # atomic on the same filesystem
     return {"ok": True, "path": path, "bytes": len(body)}
 
