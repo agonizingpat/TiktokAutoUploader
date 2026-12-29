@@ -199,18 +199,41 @@ export default function AccountsPage() {
     const openOn = () => (target === "vps" ? Accounts.openBrowserProfileVps(id) : Accounts.openBrowserProfile(id));
     // Open synchronously from the click so the browser does not block the tab.
     const popup = window.open("about:blank", "_blank");
-    setBrowserNote(n => ({ ...n, [id]: target === "vps" ? "Opening on the VPS…" : "Starting visible Chromium…" }));
-    try {
-      let result;
+    const say = (text: string) => {
+      setBrowserNote(n => ({ ...n, [id]: text }));
+      try {
+        if (popup && !popup.closed) {
+          popup.document.body.innerHTML = "";
+          const p = popup.document.createElement("p");
+          p.textContent = text;
+          p.style.cssText = "font-family:system-ui,sans-serif;max-width:560px;margin:15vh auto;padding:0 24px;color:#0f172a;line-height:1.6";
+          popup.document.body.appendChild(p);
+        }
+      } catch { /* popup may have navigated already */ }
+    };
+    say(target === "vps" ? "Opening on the VPS…" : "Starting visible Chromium…");
+    let result: any = null;
+    let lastErr: any = null;
+    // Cold VPN workers take 30-60s to boot and browsers sometimes drop the
+    // request meanwhile — retry transient failures instead of erroring once.
+    for (let attempt = 0; attempt < 3 && !result; attempt++) {
       try {
         result = await openOn();
       } catch (e: any) {
-        // Closing then quickly reopening is normal: the old session may still be shutting down.
-        if (e?.response?.status !== 409) throw e;
-        setBrowserNote(n => ({ ...n, [id]: "Previous browser session is still closing — retrying in 5s…" }));
-        await new Promise(res => setTimeout(res, 5000));
-        result = await openOn();
+        lastErr = e;
+        const status = e?.response?.status;
+        if (status === 409) {
+          say("Previous browser session is still closing — retrying…");
+          await new Promise(res => setTimeout(res, 5000));
+          continue;
+        }
+        if (status && status < 500) break; // a real API error: show it, don't retry
+        say(`Connection problem — retrying (${attempt + 1}/3)…`);
+        await new Promise(res => setTimeout(res, 3000));
       }
+    }
+    try {
+      if (!result) throw lastErr;
       if (popup) {
         popup.location.href = result.vnc_url;
         setBrowserFallbackLink(n => ({ ...n, [id]: "" }));
