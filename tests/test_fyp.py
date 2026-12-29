@@ -35,6 +35,34 @@ def _account(db, name="fypacct", valid=True):
     return acct
 
 
+def test_profile_wait_uses_startup_grace_and_reports_real_reason(monkeypatch):
+    from api.services.novnc_client import BrowserOwnerError
+    assert fyp_worker.PROFILE_STARTUP_GRACE_SECONDS >= 120
+
+    class FakeBrowser:
+        @staticmethod
+        def profile_status(account):
+            return {"status": "starting", "dns_ready": False, "error": None}
+    monkeypatch.setattr(fyp_worker, "fyp_browser", FakeBrowser)
+    monkeypatch.setattr(fyp_worker, "PROFILE_STARTUP_GRACE_SECONDS", 0.2)
+    with pytest.raises(BrowserOwnerError) as exc:
+        fyp_worker._wait_profile_active(object(), 0.6)
+    assert "dns_ready=false" in str(exc.value)
+
+
+def test_profile_wait_fails_fast_on_a_real_worker_error(monkeypatch):
+    from api.services.novnc_client import BrowserOwnerError
+
+    class FakeBrowser:
+        @staticmethod
+        def profile_status(account):
+            return {"status": "failed", "error": "VPN worker exited - reason: handshake timeout"}
+    monkeypatch.setattr(fyp_worker, "fyp_browser", FakeBrowser)
+    with pytest.raises(BrowserOwnerError) as exc:
+        fyp_worker._wait_profile_active(object(), 5)
+    assert "handshake timeout" in str(exc.value)
+
+
 def test_state_machine_rejects_invalid_transition():
     s = FYPSession(id="a" * 32, account_id=1, status="queued")
     transition(s, "validating")

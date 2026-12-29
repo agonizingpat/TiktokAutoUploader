@@ -339,6 +339,61 @@ def test_open_on_vps_unreachable_is_an_error(client, engine, monkeypatch):
     assert r.status_code == 502 and "unreachable" in r.json()["detail"]
 
 
+def _fake_browser_service(monkeypatch, profiles, open_result=None):
+    from api.services import novnc_client, vpn_manager_client
+    opened = {}
+    monkeypatch.setattr(novnc_client, "profile_browsers", profiles)
+    monkeypatch.setattr(vpn_manager_client, "profile_browsers", lambda: {"profiles": []})
+
+    def fake_open(username, *, session_id, **_kw):
+        opened["sid"] = session_id
+        return open_result or {"username": username, "session_id": session_id, "status": "starting"}
+    monkeypatch.setattr(novnc_client, "open_profile", fake_open)
+    return opened
+
+
+def test_open_clears_stale_session_marker_and_proceeds(client, engine, monkeypatch):
+    acct = _account(engine, username="20", browser_session_id="stale" * 4)
+    opened = _fake_browser_service(monkeypatch, lambda: {"profiles": []})
+    r = client.post(f"/api/accounts/{acct.id}/browser-profile/open")
+    assert r.status_code == 202, r.text
+    assert opened["sid"] != "stale" * 4
+    assert any("stale browser session marker" in m for m in _events(engine))
+
+
+def test_open_adopts_own_live_browser_after_drift(client, engine, monkeypatch):
+    acct = _account(engine, username="21")
+    live = "l" * 32
+    opened = _fake_browser_service(monkeypatch, lambda: {"profiles": [{"username": "21", "session_id": live, "status": "active"}]})
+    r = client.post(f"/api/accounts/{acct.id}/browser-profile/open")
+    assert r.status_code == 202, r.text
+    assert opened["sid"] == live and r.json()["vnc_url"].endswith(f"session={live}")
+
+
+def test_open_waits_for_a_closing_browser(client, engine, monkeypatch):
+    from api.routers import accounts as accounts_router
+    monkeypatch.setattr(accounts_router, "_CLOSING_POLL_SECONDS", 0.01)
+    acct = _account(engine, username="22")
+    calls = {"n": 0}
+
+    def profiles():
+        calls["n"] += 1
+        return {"profiles": [{"username": "22", "session_id": "x" * 32,
+                              "status": "stopping" if calls["n"] < 3 else "closed"}]}
+    _fake_browser_service(monkeypatch, profiles)
+    r = client.post(f"/api/accounts/{acct.id}/browser-profile/open")
+    assert r.status_code == 202, r.text
+    assert calls["n"] >= 3
+
+
+def test_open_conflicts_only_on_a_different_unusable_session(client, engine, monkeypatch):
+    acct = _account(engine, username="23")
+    _fake_browser_service(monkeypatch, lambda: {"profiles": []},
+                          open_result={"username": "23", "session_id": "o" * 32, "status": "stopping"})
+    r = client.post(f"/api/accounts/{acct.id}/browser-profile/open")
+    assert r.status_code == 409
+
+
 def test_video_task_refuses_instagram(engine):
     from scheduler import worker
     acct = _account(engine, has_valid_session=True, vpn_config_id="f" * 32, platform="instagram")

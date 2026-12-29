@@ -13,6 +13,7 @@ import httpx
 import os
 import re
 import threading
+import time
 import uuid
 from typing import Any, List
 
@@ -33,6 +34,8 @@ from autotok.errors import AutotokError, NotLoggedInError
 
 router = APIRouter(prefix="/api/accounts", tags=["accounts"])
 _vpn_assignment_lock = threading.RLock()
+_CLOSING_WAIT_SECONDS = 15.0
+_CLOSING_POLL_SECONDS = 1.0
 
 
 def to_read(acct: Account) -> AccountRead:
@@ -47,6 +50,14 @@ def _get(session: Session, account_id: int) -> Account:
     if not acct:
         raise HTTPException(status_code=404, detail="account not found")
     return acct
+
+
+def _own_live_profiles(profiles: list[dict], username: str) -> tuple[dict | None, dict | None]:
+    """(starting/active profile, stopping profile) reported for this username."""
+    mine = [p for p in profiles if p.get("username") == username]
+    current = next((p for p in mine if p.get("status") in ("starting", "active")), None)
+    closing = next((p for p in mine if p.get("status") == "stopping"), None)
+    return current, closing
 
 
 def _all_profile_browsers() -> dict:
@@ -286,7 +297,8 @@ def _create_profile_for_candidate(session: Session, candidate, used_names: set[s
         username=name, cookie_path=str(path), has_valid_session=False,
         login_status=login_verifier.PENDING, login_detail="cookies imported; not yet checked in a browser",
         expected_uid=candidate.expected_uid or "", session_fingerprint=candidate.session_fingerprint,
-        import_source=f"{candidate.source_file}#{candidate.source_index + 1}"[:300],
+        import_source=(f"{candidate.source_file}#{candidate.source_index + 1}"
+                       + (f".{candidate.sub_index + 1}" if getattr(candidate, "sub_index", 0) else ""))[:300],
         platform=getattr(candidate, "platform", "tiktok") or "tiktok",
         surname=(surname or "").strip()[:80],
     )
@@ -732,20 +744,27 @@ def open_account_browser_profile(account_id: int, session: Session = Depends(get
     except Exception:
         current_profiles = []
         profiles_known = False
-    current = next((
-        p for p in current_profiles
-        if p.get("username") == acct.username and p.get("status") in ("starting", "active")
-    ), None)
-    closing = next((
-        p for p in current_profiles
-        if p.get("username") == acct.username and p.get("status") == "stopping"
-    ), None)
+    current, closing = _own_live_profiles(current_profiles, acct.username)
+    # A stop in progress normally finishes within seconds: wait for it instead of failing at once.
+    deadline = time.monotonic() + _CLOSING_WAIT_SECONDS
+    while closing and time.monotonic() < deadline:
+        time.sleep(_CLOSING_POLL_SECONDS)
+        try:
+            current_profiles = _all_profile_browsers().get("profiles", [])
+        except Exception:
+            break
+        current, closing = _own_live_profiles(current_profiles, acct.username)
     if closing:
-        raise HTTPException(status_code=409, detail="This account browser is still closing. Try again in a moment.")
-    if current and acct.browser_session_id != current.get("session_id"):
-        raise HTTPException(status_code=409, detail="An older browser session is still active. Close it before reopening this profile.")
-    if current:
-        sid = current["session_id"]
+        raise HTTPException(status_code=409, detail=f"This account browser is still closing after {_CLOSING_WAIT_SECONDS:.0f}s. Try again in a moment.")
+    stored = acct.browser_session_id
+    if profiles_known and stored and not (current and current.get("session_id") == stored):
+        # No live browser carries the stored id (crash, deploy restart, manual close):
+        # it is a stale marker, not a conflict. Clear it and continue.
+        acct.browser_session_id = None
+        activity_log.record(source="browser", level="info", account=acct.username,
+                            message="cleared a stale browser session marker; no live browser had that id")
+    if current and current.get("session_id"):
+        sid = current["session_id"]  # this account's own live browser: reuse it
     elif not profiles_known and acct.browser_session_id:
         sid = acct.browser_session_id
     else:
@@ -774,12 +793,24 @@ def open_account_browser_profile(account_id: int, session: Session = Depends(get
                             message=f"profile browser could not open: {exc}")
         raise HTTPException(status_code=502, detail=f"Could not open account browser: {exc}") from None
     if result.get("session_id") != sid:
-        # Do not silently attach an unrelated/stale browser thread to this
-        # account. The user can close it and retry once noVNC status is fresh.
-        acct.browser_session_id = None
+        # The browser service kept another session for this account. Reuse it only
+        # when it is verifiably live for this account; otherwise it is a real conflict.
+        returned = result.get("session_id")
+        live = result.get("status") in ("starting", "active")
+        if returned and not live:
+            try:
+                mine, _ = _own_live_profiles(_all_profile_browsers().get("profiles", []), acct.username)
+                live = bool(mine and mine.get("session_id") == returned)
+            except Exception:
+                live = False
+        if not (returned and live):
+            acct.browser_session_id = None
+            session.add(acct)
+            session.commit()
+            raise HTTPException(status_code=409, detail="A previous browser session is still active. Close it and try again.")
+        acct.browser_session_id = returned
         session.add(acct)
         session.commit()
-        raise HTTPException(status_code=409, detail="A previous browser session is still active. Close it and try again.")
     result["vnc_url"] = (
         vpn_manager_client.build_vnc_url(acct.id, result["session_id"])
         if getattr(acct, "vpn_config_id", None) else novnc_client.build_vnc_url(result["session_id"])

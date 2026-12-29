@@ -30,6 +30,8 @@ log = logging.getLogger("fyp.worker")
 POLL_SECONDS = float(os.getenv("FYP_WORKER_POLL_SECONDS", "1.0"))
 HEARTBEAT_SECONDS = 5.0
 STALE_HEARTBEAT_SECONDS = 45.0
+# Same startup grace the VPN manager gives a worker (WireGuard + exit-IP/DNS probe + Chromium).
+PROFILE_STARTUP_GRACE_SECONDS = float(os.getenv("FYP_PROFILE_STARTUP_SECONDS", "120"))
 
 _runners_lock = threading.Lock()
 _runners: dict[str, threading.Thread] = {}
@@ -108,17 +110,30 @@ def _load_config(db: Session, session: FYPSession) -> FYPConfig:
     return FYPConfig(name="default")
 
 
+def _profile_wait_reason(profile: dict) -> str:
+    """The worker's own reason for not being active yet, never a generic timeout."""
+    if profile.get("error"):
+        return str(profile["error"])
+    if profile.get("dns_ready") is False:
+        return "VPN tunnel is up but DNS is not ready (dns_ready=false)"
+    if profile.get("vpn_status") and profile.get("vpn_status") != "connected":
+        return f"VPN is still {profile['vpn_status']}"
+    return f"last status: {profile.get('status') or 'not reported by the browser service'}"
+
+
 def _wait_profile_active(account, timeout: float) -> dict:
+    timeout = max(timeout, PROFILE_STARTUP_GRACE_SECONDS)
     deadline = time.monotonic() + timeout
     last: dict = {}
     while time.monotonic() < deadline:
         last = fyp_browser.profile_status(account) or {}
         if last.get("status") == "active":
             return last
-        if last.get("status") in {"failed", "closed"}:
+        # Fail fast only on a real worker error; a status with no error is still bootstrapping.
+        if last.get("status") == "closed" or (last.get("status") == "failed" and last.get("error")):
             raise BrowserOwnerError(f"browser profile unavailable: {last.get('error') or last.get('status')}")
         time.sleep(0.5)
-    raise BrowserOwnerError(f"browser profile did not become active within {timeout:.0f}s")
+    raise BrowserOwnerError(f"browser profile did not become active within {timeout:.0f}s: {_profile_wait_reason(last)}")
 
 
 def _scroll_once(account, config: FYPConfig) -> dict:

@@ -11,11 +11,12 @@ Rules this module enforces (see tests/test_zip_importer.py):
   is one independent TikTok login only when every TikTok session token in it
   (``sessionid``, ``sessionid_ss``, ``sid_tt``, the sid inside ``sid_guard``)
   agrees on a single value and ``uid_tt`` is not contradictory.
-* A collection with several different session tokens is AMBIGUOUS: it is
-  reported and no profile is proposed, because its other cookies cannot be
-  attributed to one login.
-* ``multi_sids`` listing several user ids is NOT several logins. It only helps
-  identify which TikTok user id the collection's own sessionid belongs to.
+* A collection holding several distinct sessionids (several sessionid cookies,
+  or ``multi_sids`` entries for several user ids) is split: every sessionid
+  becomes its own candidate with only its own session tokens plus the shared
+  non-auth cookies. A single sessionid whose other tokens disagree is still
+  AMBIGUOUS and rejected.
+* TikTok and Instagram logins in one collection are split by platform.
 * The same session found twice (same sessionid) is counted once.
 * Cookie values never leave this module except inside ``SessionCandidate``
   objects used server-side to write the account file. ``public_report`` is the
@@ -75,6 +76,7 @@ class SessionCandidate:
     multi_sids_user_count: int = 0
     warnings: list[str] = field(default_factory=list)
     platform: str = "tiktok"                 # "tiktok" or "instagram" (detected from cookie domains)
+    sub_index: int = 0                       # n-th independent login inside one cookie collection
 
 
 @dataclass
@@ -290,6 +292,9 @@ def _meta(owner: dict[str, Any], *keys: str) -> str | None:
 
 # --------------------------------------------------------------- the analysis
 
+_SHARED_AUTH_COOKIES = {"multi_sids", "tt-target-idc", "store-idc", "tt_csrf_token"}
+
+
 def analyze_collection(name: str, index: int, raw_cookies: list[Any], owner: dict[str, Any],
                        report: ScanReport, seen: dict[str, str], now: float | None = None) -> None:
     now = time.time() if now is None else now
@@ -300,6 +305,7 @@ def analyze_collection(name: str, index: int, raw_cookies: list[Any], owner: dic
         return
     unique: dict[tuple, dict[str, Any]] = {}
     conflicting_ids: set[tuple] = set()
+    alt_tokens: list[dict[str, Any]] = []  # extra session tokens sharing name/domain/path with another
     for raw in raw_cookies:
         c = normalize_cookie(raw)
         if c is None:
@@ -312,91 +318,138 @@ def analyze_collection(name: str, index: int, raw_cookies: list[Any], owner: dic
             report.duplicate_cookie_records += 1
             if unique[key]["value"] != c["value"]:
                 conflicting_ids.add(key)
+                if c["name"] in SESSION_TOKEN_COOKIES or c["name"] == "sid_guard":
+                    alt_tokens.append(c)
             continue
         unique[key] = c
     cookies = list(unique.values())
-    tiktok = [c for c in cookies if is_tiktok_domain(c["domain"])]
-    platform = "tiktok"
-    if not any(c["name"] == "sessionid" and c["value"] for c in tiktok):
-        # An Instagram login (sessionid on instagram.com) becomes an Instagram profile.
-        insta = [c for c in cookies if is_instagram_domain(c["domain"])]
-        if any(c["name"] == "sessionid" and c["value"] for c in insta):
-            tiktok, platform = insta, "instagram"
-    report.tiktok_cookie_records += sum(1 for _ in tiktok)
-    report.non_tiktok_cookie_records += len(cookies) - len(tiktok)
-    report.sessionid_cookie_records += sum(1 for c in tiktok if c["name"] == "sessionid")
-    report.sessionid_ss_cookie_records += sum(1 for c in tiktok if c["name"] == "sessionid_ss")
-    if not tiktok:
-        return
+
+    def has_sid(js: list[dict[str, Any]]) -> bool:
+        return any(c["name"] == "sessionid" and c["value"] for c in js)
+
+    # One collection may hold a TikTok AND an Instagram login: each is analyzed on its own.
+    logins = []
+    for platform, pred in (("tiktok", is_tiktok_domain), ("instagram", is_instagram_domain)):
+        site = [c for c in cookies if pred(c["domain"])]
+        alt = [c for c in alt_tokens if pred(c["domain"])]
+        if platform == "tiktok" or has_sid(site + alt):
+            logins.append((platform, pred, site, alt))
+    insta_login = len(logins) > 1
+    if insta_login and not has_sid(logins[0][2] + logins[0][3]):
+        logins = logins[1:]  # only an Instagram login here; TikTok cookies are just "other websites"
+    used = sum(len(site) for _, _, site, _ in logins)
+    report.tiktok_cookie_records += used
+    report.non_tiktok_cookie_records += len(cookies) - used
+    for platform, pred, site, alt in logins:
+        report.sessionid_cookie_records += sum(1 for c in site + alt if c["name"] == "sessionid")
+        report.sessionid_ss_cookie_records += sum(1 for c in site + alt if c["name"] == "sessionid_ss")
+        if site:
+            conflicts = {k for k in conflicting_ids if pred(k[1])}
+            _analyze_login(name, index, label, platform, site, alt, len(cookies) - len(site),
+                           conflicts, owner, report, seen, now)
+
+
+def _analyze_login(name: str, index: int, label: str, platform: str, site: list[dict[str, Any]],
+                   alt: list[dict[str, Any]], other_count: int, conflicting_ids: set[tuple],
+                   owner: dict[str, Any], report: ScanReport, seen: dict[str, str], now: float) -> None:
+    pool = site + alt
+    tk_count = len(site)
 
     def values(n: str) -> set[str]:
-        return {c["value"] for c in tiktok if c["name"] == n and c["value"]}
+        return {c["value"] for c in pool if c["name"] == n and c["value"]}
 
-    multi = [p for v in values("multi_sids") for p in parse_multi_sids(v)]
+    multi = [p for v in values("multi_sids") for p in parse_multi_sids(v)] if platform == "tiktok" else []
     multi_uids = {uid for uid, _ in multi}
     report.multi_sids_user_ids += len(multi_uids)
-    session_tokens: set[str] = set()
-    for n in SESSION_TOKEN_COOKIES:
-        session_tokens |= values(n)
-    session_tokens |= {_sid_from_guard(v) for v in values("sid_guard") if _sid_from_guard(v)}
-    sessionids = values("sessionid")
-    tk_count = len(tiktok)
+    # Every distinct sessionid (a cookie or a multi_sids entry) is one independent login.
+    sids = list(dict.fromkeys([c["value"] for c in pool if c["name"] == "sessionid" and c["value"]]
+                              + [s for _, s in multi]))
 
     def reject(reason: str, detail: str) -> None:
         report.rejected.append(RejectedCollection(name, index, reason, detail, tk_count))
 
+    if len(sids) > 1:
+        template = next((c for c in pool if c["name"] == "sessionid"), None) or \
+            {"name": "sessionid", "value": "", "domain": ".tiktok.com", "path": "/", "hostOnly": False}
+        shared = [c for c in site if c["name"] not in AUTH_COOKIE_NAMES or c["name"] in _SHARED_AUTH_COOKIES]
+        for k, sid in enumerate(sids):
+            own = [c for c in pool if (c["name"] in SESSION_TOKEN_COOKIES and c["value"] == sid)
+                   or (c["name"] == "sid_guard" and _sid_from_guard(c["value"]) == sid)]
+            warnings = [f"account {k + 1} of {len(sids)} independent logins found in this cookie collection"]
+            if not any(c["name"] == "sessionid" for c in own):
+                own += [dict(template, name=n, value=sid) for n in SESSION_TOKEN_COOKIES
+                        if not any(c["name"] == n for c in own)]
+                warnings.append("rebuilt from this account's multi_sids entry; login verification will confirm it")
+            uid = None if platform == "instagram" else next((u for u, s in multi if s == sid), None)
+            _add_candidate(name, index, f"{label} account {k + 1}", platform, shared + own, sid, uid,
+                           other_count, len(multi_uids), owner, report, seen, now, warnings, sub_index=k)
+        return
+
+    session_tokens: set[str] = set()
+    for n in SESSION_TOKEN_COOKIES:
+        session_tokens |= values(n)
+    session_tokens |= {_sid_from_guard(v) for v in values("sid_guard") if _sid_from_guard(v)}
     if len(session_tokens) > 1 or len(values("uid_tt")) > 1 or any(k[0] in AUTH_COOKIE_NAMES for k in conflicting_ids):
         reject("ambiguous", f"contains {max(len(session_tokens), 2)} different TikTok session tokens in one cookie collection; "
                             "AutoTok cannot tell which cookies belong to which login, so no profile is proposed")
         return
-    if not sessionids:
+    if not sids:
         if session_tokens or multi:
-            have = sorted({c["name"] for c in tiktok if c["name"] in AUTH_COOKIE_NAMES})
+            have = sorted({c["name"] for c in site if c["name"] in AUTH_COOKIE_NAMES})
             reject("incomplete", f"no sessionid cookie (found: {', '.join(have) or 'none'}); missing cookies are never invented")
         return
-    sid = next(iter(sessionids))
-    sid_cookie = next(c for c in tiktok if c["name"] == "sessionid")
+    warnings: list[str] = []
+    if len(multi_uids) > 1:
+        warnings.append(f"multi_sids lists {len(multi_uids)} TikTok user ids, but this collection holds only one "
+                        "usable login session; only that one is imported")
+    uid = next((u for u, s in multi if s == sids[0]), None)
+    if platform == "instagram":
+        uid = next(iter(values("ds_user_id")), None)
+    _add_candidate(name, index, label, platform, site, sids[0], uid, other_count, len(multi_uids),
+                   owner, report, seen, now, warnings)
+
+
+def _add_candidate(name: str, index: int, label: str, platform: str, login_cookies: list[dict[str, Any]],
+                   sid: str, expected_uid: str | None, other_count: int, multi_count: int,
+                   owner: dict[str, Any], report: ScanReport, seen: dict[str, str], now: float,
+                   warnings: list[str], sub_index: int = 0) -> None:
+    sid_cookie = next(c for c in login_cookies if c["name"] == "sessionid" and c["value"] == sid)
     if _expired(sid_cookie, now):
-        reject("expired", "sessionid expired before this import; the account needs a fresh login")
+        report.rejected.append(RejectedCollection(
+            name, index, "expired", "sessionid expired before this import; the account needs a fresh login", len(login_cookies)))
         return
     fp = fingerprint(sid)
     if fp in seen:
         report.duplicate_sessions += 1
-        reject("duplicate", f"same login as {seen[fp]}; counted once")
+        report.rejected.append(RejectedCollection(name, index, "duplicate", f"same login as {seen[fp]}; counted once",
+                                                  len(login_cookies)))
         return
     seen[fp] = label
-
-    usable = [c for c in tiktok if not _expired(c, now)]
-    report.expired_cookie_records += len(tiktok) - len(usable)
-    warnings: list[str] = []
+    usable = [c for c in login_cookies if not _expired(c, now)]
+    report.expired_cookie_records += len(login_cookies) - len(usable)
     if len(usable) > MAX_IMPORTED_COOKIES_PER_SESSION:
         usable = [c for c in usable if c["name"] in AUTH_COOKIE_NAMES] + \
                  [c for c in usable if c["name"] not in AUTH_COOKIE_NAMES][: MAX_IMPORTED_COOKIES_PER_SESSION]
         usable = usable[:MAX_IMPORTED_COOKIES_PER_SESSION]
         warnings.append(f"only the first {MAX_IMPORTED_COOKIES_PER_SESSION} TikTok cookies are imported")
-    expected_uid = next((uid for uid, s in multi if s == sid), None)
-    if platform == "instagram":
-        expected_uid = next(iter(values("ds_user_id")), None)
-    if len(multi_uids) > 1:
-        warnings.append(f"multi_sids lists {len(multi_uids)} TikTok user ids, but this collection holds only one "
-                        "usable login session; only that one is imported")
     if not expected_uid:
         warnings.append("the TikTok user id for this session could not be determined from the cookies; "
                         "login can be confirmed but identity cannot be compared")
-    if len(cookies) - len(tiktok):
-        warnings.append(f"{len(cookies) - len(tiktok)} cookies for other websites are not imported")
+    if other_count:
+        warnings.append(f"{other_count} cookies for other websites are not imported")
     report.candidates.append(SessionCandidate(
-        source_file=name, source_index=index, cookies=usable, session_fingerprint=fp,
+        source_file=name, source_index=index, cookies=usable, session_fingerprint=fingerprint(sid),
         expected_uid=expected_uid,
         user_agent=_meta(owner, "user_agent", "userAgent", "user-agent"),
         proxy=_meta(owner, "proxy", "proxy_url"),
         account_hint=_meta(owner, "username", "account", "account_name", "name", "label"),
         tiktok_cookie_count=len(usable),
         auth_cookie_names=sorted({c["name"] for c in usable if c["name"] in AUTH_COOKIE_NAMES}),
-        non_tiktok_cookie_count=len(cookies) - len(tiktok),
-        multi_sids_user_count=len(multi_uids),
+        non_tiktok_cookie_count=other_count,
+        multi_sids_user_count=multi_count,
         warnings=warnings,
         platform=platform,
+        sub_index=sub_index,
     ))
 
 
@@ -548,6 +601,7 @@ def public_report(report: ScanReport) -> dict[str, Any]:
             "source_index": c.source_index,
             "account_hint": c.account_hint,
             "platform": c.platform,
+            "sub_index": c.sub_index,
             "has_sessionid": True,
             "tiktok_cookie_count": c.tiktok_cookie_count,
             "auth_cookie_names": c.auth_cookie_names,

@@ -85,6 +85,7 @@ export interface ZipImportCandidate {
   non_tiktok_cookie_count?: number;
   expected_uid_hint?: string | null;
   multi_sids_user_count?: number;
+  sub_index?: number;
   session_expired?: boolean;
   status: string;
   warnings?: string[];

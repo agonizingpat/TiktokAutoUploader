@@ -110,19 +110,35 @@ def test_six_session_objects_in_one_json_are_six_sessions():
     assert [c.account_hint for c in r.candidates] == [f"user{i}" for i in range(6)]
 
 
-def test_flat_array_with_many_multi_sids_is_one_session():
+def test_flat_array_with_many_multi_sids_is_split_per_account():
     extra = [f"72{i:017d}" for i in range(5)]
     r = zci.scan_zip_bytes(_zip({"flat.json": json.dumps(session_jar("only", extra_uids=extra))}))
-    assert len(r.candidates) == 1
+    assert len(r.candidates) == 6
     assert r.multi_sids_user_ids == 6
-    assert any("multi_sids lists 6" in w for w in r.candidates[0].warnings)
+    assert len({c.session_fingerprint for c in r.candidates}) == 6
+    assert {c.expected_uid for c in r.candidates} == {"7000000000000000001", *extra}
+    assert [c.sub_index for c in r.candidates] == list(range(6))
+    for c in r.candidates:  # each split account carries only its own session token
+        assert len({x["value"] for x in c.cookies if x["name"] in ("sessionid", "sid_tt", "sessionid_ss")}) == 1
 
 
-def test_flat_array_with_two_different_sessionids_is_ambiguous_not_split():
+def test_flat_array_with_two_different_sessionids_is_split():
     jar = session_jar("a1", others=False) + [{"name": "sessionid", "value": "b2", "domain": "www.tiktok.com", "path": "/", "hostOnly": True}]
     r = zci.scan_zip_bytes(_zip({"mixed.json": json.dumps(jar)}))
-    assert r.candidates == []
-    assert r.rejected[0].reason == "ambiguous"
+    assert len(r.candidates) == 2 and r.rejected == []
+    a, b = r.candidates
+    assert a.expected_uid == "7000000000000000001" and b.expected_uid is None
+
+
+def test_one_json_with_tiktok_and_instagram_logins_splits_by_platform():
+    jar = session_jar("tk1", others=False) + [
+        {"name": "sessionid", "value": "ig1", "domain": ".instagram.com", "path": "/", "expirationDate": FUTURE},
+        {"name": "ds_user_id", "value": "4242", "domain": ".instagram.com", "path": "/", "expirationDate": FUTURE}]
+    r = zci.scan_zip_bytes(_zip({"both.json": json.dumps(jar)}))
+    assert sorted(c.platform for c in r.candidates) == ["instagram", "tiktok"]
+    ig = next(c for c in r.candidates if c.platform == "instagram")
+    assert ig.expected_uid == "4242" and all(zci.is_instagram_domain(x["domain"]) for x in ig.cookies)
+    assert [p["platform"] for p in zci.public_report(r)["candidates"]] == [c.platform for c in r.candidates]
 
 
 def test_duplicate_session_counted_once():
@@ -205,6 +221,19 @@ def test_numeric_names_skip_existing():
 
 
 # ------------------------------------------------------------------ API
+
+def test_single_json_with_six_accounts_commits_six_profiles(client):
+    extra = [f"73{i:017d}" for i in range(5)]
+    blob = json.dumps(session_jar("main", extra_uids=extra)).encode()
+    upload = lambda: {"file": ("export.json", blob, "application/json")}
+    preview = client.post("/api/accounts/import-zip/preview", files=upload()).json()
+    names = [c["proposed_name"] for c in preview["report"]["candidates"]]
+    assert len(names) == 6 and None not in names and len(set(names)) == 6
+    body = client.post("/api/accounts/import-zip/commit?verify=false", files=upload()).json()
+    assert body["imported_count"] == 6
+    again = client.post("/api/accounts/import-zip/commit?verify=false", files=upload()).json()
+    assert again["imported_count"] == 0 and again["already_imported_count"] == 6
+
 
 def test_six_sessions_create_six_isolated_profiles(client, verify_calls):
     store = AccountStore()

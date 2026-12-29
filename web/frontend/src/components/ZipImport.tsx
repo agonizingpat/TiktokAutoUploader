@@ -61,9 +61,9 @@ export default function ZipImport({ onDone }: { onDone?: () => void }) {
         </label>
         <label className="text-xs text-slate-600">Platform
           <select className="input mt-1 w-full" value={platform} onChange={e => setPlatform(e.target.value as "auto" | "tiktok" | "instagram")}>
-            <option value="auto">Detect automatically</option>
-            <option value="tiktok">TikTok</option>
-            <option value="instagram">Instagram</option>
+            <option value="auto">Detect per login (TikTok + Instagram)</option>
+            <option value="tiktok">Only TikTok</option>
+            <option value="instagram">Only Instagram</option>
           </select>
         </label>
       </div>
@@ -101,9 +101,9 @@ export default function ZipImport({ onDone }: { onDone?: () => void }) {
             <div className="rounded-md border border-slate-200">
               <div className="border-b border-slate-200 px-3 py-2 font-medium">Profiles to create</div>
               {rep.candidates.map(c => (
-                <div key={`${c.source_file}-${c.source_index}`} className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-100 px-3 py-2 last:border-0">
+                <div key={`${c.source_file}-${c.source_index}-${c.sub_index ?? 0}`} className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-100 px-3 py-2 last:border-0">
                   <div className="min-w-0">
-                    <div className="truncate text-xs text-slate-700">{c.source_file}{c.account_hint ? ` · ${c.account_hint}` : ""}{c.platform === "instagram" ? " · Instagram" : ""}</div>
+                    <div className="truncate text-xs text-slate-700">{c.source_file}{c.sub_index ? ` · account ${c.sub_index + 1}` : ""}{c.account_hint ? ` · ${c.account_hint}` : ""} · {c.platform === "instagram" ? "Instagram" : "TikTok"}</div>
                     {c.skip_reason && <div className="text-[11px] text-slate-500">Skipped: {c.skip_reason}</div>}
                     <div className="text-[11px] text-slate-500">{c.tiktok_cookie_count} TikTok cookies{c.expected_uid_hint ? ` · user id ${c.expected_uid_hint}` : " · user id unknown"}</div>
                     {c.warnings?.map((w, i) => <div key={i} className="text-[11px] text-amber-700">{w}</div>)}
