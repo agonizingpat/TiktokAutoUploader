@@ -54,8 +54,8 @@ export default function ProfilesTable(p: Props) {
                   <button className="flex min-w-0 items-center gap-2.5 text-left" onClick={() => p.onEdit(a)}>
                     <Avatar name={a.display_name || a.username} />
                     <span className="min-w-0">
-                      <span className="block truncate font-semibold text-slate-900">{a.display_name || a.username}</span>
-                      <span className="block truncate text-xs text-slate-500">@{a.username}</span>
+                      <span className="block truncate font-semibold text-slate-900">{a.display_name || a.login_identity || `Profile ${a.username}`}{a.surname ? <span className="font-normal text-slate-500"> · {a.surname}</span> : null}</span>
+                      <span className="block truncate text-xs text-slate-500">{a.platform === "instagram" ? "Instagram" : "TikTok"} · profile #{a.username}</span>
                     </span>
                   </button>
                 </td>

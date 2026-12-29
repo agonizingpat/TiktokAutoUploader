@@ -250,10 +250,10 @@ def test_reupload_retries_only_missing_and_never_duplicates(client):
 def test_one_failing_session_does_not_affect_others(client, monkeypatch):
     from api.routers import accounts as router
     real = router._create_profile_for_candidate
-    def flaky(session, candidate, used):
+    def flaky(session, candidate, used, surname=""):
         if candidate.source_file == "bad.json":
             raise RuntimeError("boom")
-        return real(session, candidate, used)
+        return real(session, candidate, used, surname)
     monkeypatch.setattr(router, "_create_profile_for_candidate", flaky)
     blob = _zip({"good.json": json.dumps(session_jar("g1")), "bad.json": json.dumps(session_jar("b1", "7500000000000000001"))})
     body = post(client, "/api/accounts/import-zip/commit", blob, verify="false").json()

@@ -254,3 +254,93 @@ def test_vpn_state_refreshes_checked_time(engine):
         row = s.get(Account, acct.id)
         age = (now_utc().replace(tzinfo=None) - row.vpn_checked_at.replace(tzinfo=None)).total_seconds()
         assert age < 30
+
+
+
+# ---------------------------------------------------------------- import batch
+
+def _cookie_json(sid, site="tiktok", uid=None):
+    import json
+    domain = ".tiktok.com" if site == "tiktok" else ".instagram.com"
+    cookies = [{"name": "sessionid", "value": sid, "domain": domain, "path": "/"}]
+    if uid:
+        cookies.append({"name": "ds_user_id", "value": uid, "domain": domain, "path": "/"})
+    return json.dumps(cookies).encode()
+
+
+def _zip(files):
+    import io
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for name, data in files.items():
+            z.writestr(name, data)
+    return buf.getvalue()
+
+
+@pytest.fixture
+def client(engine):
+    from fastapi.testclient import TestClient
+    from api.main import create_app
+    with TestClient(create_app(), base_url="http://localhost", headers={"X-Requested-With": "autotok"}) as c:
+        yield c
+
+
+def test_import_dedupes_by_identity_not_count(client, engine):
+    """7 existing + a file with 3 of them and 5 genuinely new: exactly 5 are created."""
+    first = _zip({f"a{i}.json": _cookie_json(f"sess-old-{i}") for i in range(1, 8)})
+    r = client.post("/api/accounts/import-zip/commit?verify=false", files={"file": ("first.zip", first, "application/zip")})
+    assert r.status_code == 201 and r.json()["imported_count"] == 7
+    mixed = {f"old{i}.json": _cookie_json(f"sess-old-{i}") for i in (2, 4, 6)}
+    mixed.update({f"new{i}.json": _cookie_json(f"sess-new-{i}") for i in range(1, 6)})
+    r = client.post("/api/accounts/import-zip/commit?verify=false&group_name=Batch%20B&surname=Smith",
+                    files={"file": ("second.zip", _zip(mixed), "application/zip")})
+    body = r.json()
+    assert body["imported_count"] == 5 and body["already_imported_count"] == 3
+    skipped = [x for x in body["results"] if x["status"] == "already_imported"]
+    assert all("identical sessionid" in x["reason"] for x in skipped)
+    assert body["group"]["name"] == "Batch B"
+    from api.models import Account
+    with Session(engine) as s:
+        new = [a for a in s.exec(select(Account)).all() if a.surname == "Smith"]
+        assert len(new) == 5
+
+
+def test_instagram_cookies_detected_as_instagram():
+    from api.services import zip_cookie_importer as z
+    report = z.scan_zip_bytes(_zip({"ig.json": _cookie_json("ig-sess", site="instagram", uid="4242")}))
+    assert len(report.candidates) == 1
+    cand = report.candidates[0]
+    assert cand.platform == "instagram" and cand.expected_uid == "4242"
+
+
+def test_unique_display_name_suffixes_per_platform(engine):
+    from api.services.profile_names import unique_display_name
+    _account(engine, username="1", display_name="sam")
+    _account(engine, username="2", display_name="sam-2")
+    _account(engine, username="3", display_name="sam", platform="instagram")
+    with Session(engine) as s:
+        assert unique_display_name(s, "tiktok", "sam") == "sam-3"
+        assert unique_display_name(s, "instagram", "other") == "other"
+    assert any("shown as 'sam-3'" in m for m in _events(engine))
+
+
+def test_open_on_vps_requires_config(client, engine, monkeypatch):
+    monkeypatch.delenv("AUTOTOK_VPS_API_URL", raising=False)
+    acct = _account(engine, username="9")
+    r = client.post(f"/api/accounts/{acct.id}/browser-profile/open-vps")
+    assert r.status_code == 400 and "AUTOTOK_VPS_API_URL" in r.json()["detail"]
+
+
+def test_open_on_vps_unreachable_is_an_error(client, engine, monkeypatch):
+    monkeypatch.setenv("AUTOTOK_VPS_API_URL", "http://127.0.0.1:9")
+    acct = _account(engine, username="10")
+    r = client.post(f"/api/accounts/{acct.id}/browser-profile/open-vps")
+    assert r.status_code == 502 and "unreachable" in r.json()["detail"]
+
+
+def test_video_task_refuses_instagram(engine):
+    from scheduler import worker
+    acct = _account(engine, has_valid_session=True, vpn_config_id="f" * 32, platform="instagram")
+    ok, msg, _ = worker.run_video_link_task(_video_row(acct, "save"))
+    assert not ok and "TikTok" in msg

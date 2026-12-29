@@ -18,6 +18,9 @@ export default function ZipImport({ onDone }: { onDone?: () => void }) {
   const [note, setNote] = useState("");
   const [preview, setPreview] = useState<ZipImportPreview | null>(null);
   const [result, setResult] = useState<ZipImportResult | null>(null);
+  const [groupName, setGroupName] = useState("");
+  const [surname, setSurname] = useState("");
+  const [platform, setPlatform] = useState<"auto" | "tiktok" | "instagram">("auto");
 
   const scan = useMutation({
     mutationFn: (f: File) => Accounts.importZipPreview(f),
@@ -25,7 +28,7 @@ export default function ZipImport({ onDone }: { onDone?: () => void }) {
     onError: e => { setPreview(null); setNote(errorMessage(e)); },
   });
   const commit = useMutation({
-    mutationFn: () => Accounts.importZipCommit(file!),
+    mutationFn: () => Accounts.importZipCommit(file!, { group_name: groupName.trim(), surname: surname.trim(), platform }),
     onSuccess: r => { setResult(r); setPreview(null); qc.invalidateQueries({ queryKey: ["accounts"] }); qc.invalidateQueries({ queryKey: ["account-groups"] }); },
     onError: e => setNote(errorMessage(e)),
   });
@@ -38,6 +41,7 @@ export default function ZipImport({ onDone }: { onDone?: () => void }) {
 
   const pick = (f?: File | null) => {
     if (!f) return;
+    if (!groupName.trim()) return setNote("Enter a group name first — the imported profiles go into that group.");
     if (!/\.(zip|json)$/i.test(f.name)) return setNote("Please choose a .zip or .json file.");
     if (f.size > MAX) return setNote("The ZIP is too large (maximum 25 MB).");
     setFile(f); setResult(null); setPreview(null); setNote(""); scan.mutate(f);
@@ -48,6 +52,21 @@ export default function ZipImport({ onDone }: { onDone?: () => void }) {
 
   return (
     <div className="space-y-3 text-sm">
+      <div className="grid gap-2 sm:grid-cols-3">
+        <label className="text-xs text-slate-600">Group name <span className="text-red-600">*</span>
+          <input className="input mt-1 w-full" value={groupName} onChange={e => setGroupName(e.target.value)} placeholder="e.g. Batch March" maxLength={80} />
+        </label>
+        <label className="text-xs text-slate-600">Surname / tag (optional)
+          <input className="input mt-1 w-full" value={surname} onChange={e => setSurname(e.target.value)} placeholder="shown on every profile" maxLength={80} />
+        </label>
+        <label className="text-xs text-slate-600">Platform
+          <select className="input mt-1 w-full" value={platform} onChange={e => setPlatform(e.target.value as "auto" | "tiktok" | "instagram")}>
+            <option value="auto">Detect automatically</option>
+            <option value="tiktok">TikTok</option>
+            <option value="instagram">Instagram</option>
+          </select>
+        </label>
+      </div>
       <div
         className={`rounded-lg border-2 border-dashed px-4 py-6 text-center transition ${drag ? "border-brand-500 bg-brand-500/10" : "border-slate-300"}`}
         onDragOver={e => { e.preventDefault(); setDrag(true); }} onDragLeave={() => setDrag(false)}
@@ -84,7 +103,8 @@ export default function ZipImport({ onDone }: { onDone?: () => void }) {
               {rep.candidates.map(c => (
                 <div key={`${c.source_file}-${c.source_index}`} className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-100 px-3 py-2 last:border-0">
                   <div className="min-w-0">
-                    <div className="truncate text-xs text-slate-700">{c.source_file}{c.account_hint ? ` · ${c.account_hint}` : ""}</div>
+                    <div className="truncate text-xs text-slate-700">{c.source_file}{c.account_hint ? ` · ${c.account_hint}` : ""}{c.platform === "instagram" ? " · Instagram" : ""}</div>
+                    {c.skip_reason && <div className="text-[11px] text-slate-500">Skipped: {c.skip_reason}</div>}
                     <div className="text-[11px] text-slate-500">{c.tiktok_cookie_count} TikTok cookies{c.expected_uid_hint ? ` · user id ${c.expected_uid_hint}` : " · user id unknown"}</div>
                     {c.warnings?.map((w, i) => <div key={i} className="text-[11px] text-amber-700">{w}</div>)}
                   </div>
@@ -122,7 +142,7 @@ export default function ZipImport({ onDone }: { onDone?: () => void }) {
                 <span className="min-w-0 truncate">{r.source_file} → <b>{r.username ?? "—"}</b>{r.cookie_count ? ` · ${r.cookie_count} cookies` : ""}</span>
                 <span className="flex items-center gap-2">
                   {r.status === "failed" && <span className="text-red-700">{r.error}</span>}
-                  {r.status === "already_imported" && <span className="text-slate-500">already imported</span>}
+                  {r.status === "already_imported" && <span className="text-slate-500">{r.reason ?? "already imported"}</span>}
                   {acct && <LoginStatusChip account={acct} />}
                   {acct && !isVerifying(acct) && acct.login_status !== "login_verified" && (
                     <button className="btn-secondary px-2 py-0.5 text-xs" onClick={() => verify.mutate(acct.id)}><RotateCcw size={12} /> Re-check</button>

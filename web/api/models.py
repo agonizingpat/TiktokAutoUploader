@@ -31,6 +31,10 @@ class Account(SQLModel, table=True):
     vpn_status: str = Field(default="", max_length=20)
     vpn_error: str = Field(default="", max_length=500)
     vpn_checked_at: Optional[datetime] = Field(default=None)
+    # Which site this profile logs into: "tiktok" or "instagram".
+    platform: str = Field(default="tiktok", max_length=16)
+    # Optional tag/surname given at import time, shown next to the username.
+    surname: str = Field(default="", max_length=80)
     # Real-browser login verification (ZIP import / re-verify). Empty = never checked.
     login_status: str = Field(default="", max_length=40)
     login_detail: str = Field(default="", max_length=500)

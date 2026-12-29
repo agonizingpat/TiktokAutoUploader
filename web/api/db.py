@@ -78,7 +78,7 @@ def init_db() -> None:
 
 
 # Stored in SQLite's PRAGMA user_version once every step of _migrate has finished.
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 
 def _migrate(eng: Engine) -> None:
@@ -182,6 +182,7 @@ def _migrate(eng: Engine) -> None:
                             raise
         _migrate_v9(conn)
         _migrate_v10(conn)
+        _migrate_v11(conn)
         conn.exec_driver_sql(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 
@@ -224,6 +225,17 @@ def _migrate_v10(conn) -> None:
     ):
         if name not in cols:
             _add_column(conn, "accounts", ddl)
+
+
+def _migrate_v11(conn) -> None:
+    """Platform (tiktok/instagram) and import surname on accounts. Safe to repeat."""
+    if conn.exec_driver_sql("SELECT 1 FROM sqlite_master WHERE type='table' AND name='accounts'").first() is None:
+        return
+    cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(accounts)")}
+    if "platform" not in cols:
+        _add_column(conn, "accounts", "platform VARCHAR(16) NOT NULL DEFAULT 'tiktok'")
+    if "surname" not in cols:
+        _add_column(conn, "accounts", "surname VARCHAR(80) NOT NULL DEFAULT ''")
 
 
 def get_session() -> Iterator[Session]:

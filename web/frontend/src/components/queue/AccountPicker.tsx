@@ -12,7 +12,7 @@ export default function AccountPicker({ accounts, groups, accountIds, groupIds, 
   const [tab, setTab] = useState<"groups" | "accounts">(groups.length ? "groups" : "accounts");
   const [q, setQ] = useState("");
   const toggle = (list: number[], id: number) => (list.includes(id) ? list.filter(x => x !== id) : [...list, id]);
-  const shown = accounts.filter(a => !q || (a.username + " " + (a.display_name ?? "")).toLowerCase().includes(q.toLowerCase()));
+  const shown = accounts.filter(a => (a.platform ?? "tiktok") === "tiktok").filter(a => !q || (a.username + " " + (a.display_name ?? "")).toLowerCase().includes(q.toLowerCase()));
   const readyShown = shown.filter(a => a.has_valid_session).map(a => a.id);
 
   return (

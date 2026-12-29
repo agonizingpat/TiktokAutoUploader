@@ -18,6 +18,9 @@ export default function FYPPage() {
   const [targetUrl, setTargetUrl] = useState("https://www.tiktok.com/foryou");
   const [duration, setDuration] = useState(120);
   const [maxVideos, setMaxVideos] = useState(25);
+  // Seconds between scrolls; remembered in this browser. Default matches the server default (2.5s).
+  const [scrollEvery, setScrollEvery] = useState(() => Number(localStorage.getItem("autotok.fyp.scrollEvery")) || 2.5);
+  useEffect(() => { localStorage.setItem("autotok.fyp.scrollEvery", String(scrollEvery)); }, [scrollEvery]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -27,7 +30,7 @@ export default function FYPPage() {
   };
   useEffect(() => { load(); const t = setInterval(load, 3000); return () => clearInterval(t); }, []);
 
-  const accounts = overview?.accounts ?? [];
+  const accounts = (overview?.accounts ?? []).filter(a => (a as { platform?: string }).platform !== "instagram");
   const configs = overview?.configs ?? [];
   const sessions = overview?.sessions ?? [];
 
@@ -37,7 +40,7 @@ export default function FYPPage() {
     try {
       let cid = configId || undefined;
       if (!cid) {
-        const created = await Fyp.createConfig({ name: `fyp-${Date.now()}`, duration_seconds: duration, max_videos: maxVideos, target_url: targetUrl || undefined });
+        const created = await Fyp.createConfig({ name: `fyp-${Date.now()}`, duration_seconds: duration, max_videos: maxVideos, target_url: targetUrl || undefined, scroll_interval_ms: Math.round(Math.min(60, Math.max(0.25, scrollEvery || 2.5)) * 1000) });
         cid = created.id;
       }
       await Fyp.createSession({ account_id: Number(accountId), config_id: cid, target_url: targetUrl || undefined, idempotency_key: `ui-${accountId}-${Date.now()}` });
@@ -76,7 +79,8 @@ export default function FYPPage() {
         <label className="text-sm">Target URL
           <input className="mt-1 w-full rounded border border-slate-300 px-2 py-1" value={targetUrl} onChange={e => setTargetUrl(e.target.value)} placeholder="https://www.tiktok.com/foryou" />
         </label>
-        <div className="grid grid-cols-2 gap-2">
+        <div className="grid grid-cols-3 gap-2">
+          <label className="text-sm" title="Wait this many seconds between scrolls (0.25–60)">Scroll every (s)<input type="number" min={0.25} max={60} step={0.25} className="mt-1 w-full rounded border border-slate-300 px-2 py-1" value={scrollEvery} onChange={e => setScrollEvery(Number(e.target.value))} /></label>
           <label className="text-sm">Seconds<input type="number" className="mt-1 w-full rounded border border-slate-300 px-2 py-1" value={duration} onChange={e => setDuration(Number(e.target.value))} /></label>
           <label className="text-sm">Max videos<input type="number" className="mt-1 w-full rounded border border-slate-300 px-2 py-1" value={maxVideos} onChange={e => setMaxVideos(Number(e.target.value))} /></label>
         </div>

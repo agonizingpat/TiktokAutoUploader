@@ -87,6 +87,8 @@ export default function AccountsPage() {
   });
   const [checkNote, setCheckNote] = useState<Record<number, string>>({});
   const [browserNote, setBrowserNote] = useState<Record<number, string>>({});
+  const [platformTab, setPlatformTab] = useState<"tiktok" | "instagram">("tiktok");
+  const shown = (data ?? []).filter(a => (a.platform ?? "tiktok") === platformTab);
   const [browserFallbackLink, setBrowserFallbackLink] = useState<Record<number, string>>({});
   const [importNote, setImportNote] = useState("");
   const [jsonText, setJsonText] = useState("");
@@ -193,12 +195,22 @@ export default function AccountsPage() {
     onError: (e, id) => setBrowserNote(n => ({ ...n, [id]: errorMessage(e) })),
   });
 
-  const openProfile = async (id: number) => {
+  const openProfile = async (id: number, target: "local" | "vps" = "local") => {
+    const openOn = () => (target === "vps" ? Accounts.openBrowserProfileVps(id) : Accounts.openBrowserProfile(id));
     // Open synchronously from the click so the browser does not block the tab.
     const popup = window.open("about:blank", "_blank");
-    setBrowserNote(n => ({ ...n, [id]: "Starting visible Chromium…" }));
+    setBrowserNote(n => ({ ...n, [id]: target === "vps" ? "Opening on the VPS…" : "Starting visible Chromium…" }));
     try {
-      const result = await Accounts.openBrowserProfile(id);
+      let result;
+      try {
+        result = await openOn();
+      } catch (e: any) {
+        // Closing then quickly reopening is normal: the old session may still be shutting down.
+        if (e?.response?.status !== 409) throw e;
+        setBrowserNote(n => ({ ...n, [id]: "Previous browser session is still closing — retrying in 5s…" }));
+        await new Promise(res => setTimeout(res, 5000));
+        result = await openOn();
+      }
       if (popup) {
         popup.location.href = result.vnc_url;
         setBrowserFallbackLink(n => ({ ...n, [id]: "" }));
@@ -208,8 +220,9 @@ export default function AccountsPage() {
       }
       qc.invalidateQueries({ queryKey: ["browser-profiles"] });
     } catch (e) {
-      popup?.close();
-      setBrowserNote(n => ({ ...n, [id]: errorMessage(e) }));
+      const msg = errorMessage(e);
+      if (popup && !popup.closed) showPopupError(popup, msg);
+      setBrowserNote(n => ({ ...n, [id]: `Could not open profile: ${msg}` }));
     }
   };
 
@@ -453,6 +466,15 @@ export default function AccountsPage() {
         </div>
       </div>
 
+      <div className="flex gap-1 border-b border-slate-200" role="tablist">
+        {(["tiktok", "instagram"] as const).map(p => (
+          <button key={p} role="tab" aria-selected={platformTab === p} onClick={() => setPlatformTab(p)}
+            className={`px-4 py-2 text-sm font-medium border-b-2 -mb-px ${platformTab === p ? "border-brand-600 text-brand-700" : "border-transparent text-slate-500 hover:text-slate-700"}`}>
+            {p === "tiktok" ? "TikTok" : "Instagram"} ({(data ?? []).filter(a => (a.platform ?? "tiktok") === p).length})
+          </button>
+        ))}
+      </div>
+
       <div className="card p-0 overflow-x-auto">
         <table className="w-full text-sm">
           <thead className="bg-slate-50 text-xs uppercase tracking-wide text-slate-500">
@@ -472,18 +494,17 @@ export default function AccountsPage() {
                 </td>
               </tr>
             )}
-            {!isLoading && data && data.length === 0 && (
+            {!isLoading && data && shown.length === 0 && (
               <tr>
                 <td className="p-6 text-center text-slate-500" colSpan={5}>
-                  No accounts yet. Choose a JSON file or use "Add via browser".
+                  No {platformTab === "tiktok" ? "TikTok" : "Instagram"} profiles yet. Import a ZIP/JSON of cookies{platformTab === "tiktok" ? ' or use "Add via browser"' : ""}.
                 </td>
               </tr>
             )}
-            {data?.map(a => (
+            {shown.map(a => (
               <tr key={a.id} className="hover:bg-slate-50 align-top">
                 <td className="p-3">
-                  <div className="font-medium">{a.username}</div>
-                  {a.display_name && <div className="text-xs text-slate-500">{a.display_name}</div>}
+                  <ProfileName account={a} onSaved={() => qc.invalidateQueries({ queryKey: ["accounts"] })} />
                 </td>
                 <td className="p-3">
                   <LoginStatusChip account={a} />
@@ -512,12 +533,12 @@ export default function AccountsPage() {
                   >
                     <Globe size={14} /> {newVpnMut.isPending && newVpnMut.variables === a.id ? "Getting IP…" : "New USA IP"}
                   </button>
-                  <Link
+                  {(a.platform ?? "tiktok") === "tiktok" && <Link
                     to={`/login?username=${encodeURIComponent(a.username)}`}
                     className="inline-flex items-center gap-1 text-brand-600 text-xs font-medium"
                   >
                     <RefreshCcw size={14} /> Re-login
-                  </Link>
+                  </Link>}
                   {activeProfiles.has(a.username) ? (
                     <button
                       className="inline-flex items-center gap-1 text-slate-700 text-xs font-medium"
@@ -527,12 +548,22 @@ export default function AccountsPage() {
                       <Square size={13} /> {closeProfileMut.isPending && closeProfileMut.variables === a.id ? "Closing…" : "Close Profile"}
                     </button>
                   ) : (
-                    <button
-                      className="inline-flex items-center gap-1 text-brand-600 text-xs font-medium"
-                      onClick={() => openProfile(a.id)}
-                    >
-                      <MonitorPlay size={14} /> Open Profile
-                    </button>
+                    <>
+                      <button
+                        className="inline-flex items-center gap-1 text-brand-600 text-xs font-medium"
+                        onClick={() => openProfile(a.id, "local")}
+                        title="Open this profile's browser on this machine"
+                      >
+                        <MonitorPlay size={14} /> Open here
+                      </button>
+                      <button
+                        className="inline-flex items-center gap-1 text-brand-600 text-xs font-medium"
+                        onClick={() => openProfile(a.id, "vps")}
+                        title="Open this profile's browser on the VPS AutoTok deployment"
+                      >
+                        <Globe size={14} /> Open on VPS
+                      </button>
+                    </>
                   )}
                   <button
                     className="inline-flex items-center gap-1 text-red-600 text-xs font-medium"
@@ -601,5 +632,65 @@ function CheckProgress({ ids, accounts }: { ids: number[]; accounts: VpnAccount[
         ? <>Checking logins: {done} of {rows.length} done{current ? <> · now <b>{current.username}</b></> : null}</>
         : <>Login check finished: {rows.length} of {rows.length}</>}
     </span>
+  );
+}
+
+// Keep the popup open and explain the failure instead of flashing it closed.
+// Built with textContent so a server message can never inject markup.
+function showPopupError(popup: Window, message: string) {
+  try {
+    const d = popup.document;
+    d.title = "Profile could not open";
+    d.body.innerHTML = "";
+    d.body.style.cssText = "font-family:system-ui,sans-serif;max-width:560px;margin:15vh auto;padding:0 24px;color:#0f172a";
+    const h = d.createElement("h1");
+    h.textContent = "This browser profile could not open";
+    h.style.fontSize = "20px";
+    const p = d.createElement("p");
+    p.textContent = message;
+    p.style.cssText = "color:#b91c1c;white-space:pre-wrap;line-height:1.5";
+    const b = d.createElement("button");
+    b.textContent = "Close this tab";
+    b.style.cssText = "padding:8px 16px;border-radius:8px;border:1px solid #cbd5e1;background:#fff;cursor:pointer";
+    b.onclick = () => popup.close();
+    d.body.append(h, p, b);
+  } catch {
+    // The popup already navigated elsewhere; leave it alone.
+  }
+}
+
+function ProfileName({ account, onSaved }: { account: VpnAccount; onSaved: () => void }) {
+  const [editing, setEditing] = useState(false);
+  const [name, setName] = useState(account.display_name ?? "");
+  const [surname, setSurname] = useState(account.surname ?? "");
+  const [err, setErr] = useState("");
+  const label = account.display_name || account.login_identity || `Profile ${account.username}`;
+  const save = async () => {
+    try {
+      await Accounts.update(account.id, { display_name: name.trim(), surname: surname.trim() });
+      setEditing(false); setErr(""); onSaved();
+    } catch (e) { setErr(errorMessage(e)); }
+  };
+  if (editing) {
+    return (
+      <div className="space-y-1">
+        <input className="input text-xs w-40" value={name} onChange={e => setName(e.target.value)} placeholder="Username" aria-label="Username" />
+        <input className="input text-xs w-40" value={surname} onChange={e => setSurname(e.target.value)} placeholder="Surname / tag" aria-label="Surname" />
+        <div className="space-x-2 text-xs">
+          <button className="text-brand-600 font-medium" onClick={save}>Save</button>
+          <button className="text-slate-500" onClick={() => setEditing(false)}>Cancel</button>
+        </div>
+        {err && <div className="text-xs text-red-600">{err}</div>}
+      </div>
+    );
+  }
+  return (
+    <div>
+      <div className="font-medium">{label}{account.surname ? <span className="text-slate-500 font-normal"> · {account.surname}</span> : null}</div>
+      <div className="text-xs text-slate-400">
+        profile #{account.username}{" "}
+        <button className="text-brand-600" onClick={() => { setName(account.display_name ?? ""); setSurname(account.surname ?? ""); setEditing(true); }}>edit</button>
+      </div>
+    </div>
   );
 }

@@ -9,6 +9,7 @@ import contextlib
 import io
 import zipfile
 import hmac
+import httpx
 import os
 import re
 import threading
@@ -24,7 +25,7 @@ from api.models_video_link_tasks import VideoLinkTask
 from api.schemas import (
     AccountCreate, AccountRead, AccountUpdate, AccountVpnUpdate, BrowserProfileCookieSyncRequest, SessionCheckResponse,
 )
-from api.services import account_store, activity as activity_log, login_verifier, novnc_client, vpn_manager_client, vpn_pool, zip_cookie_importer
+from api.services import account_store, activity as activity_log, login_verifier, novnc_client, profile_names, vpn_manager_client, vpn_pool, zip_cookie_importer
 from api.routers.login import profile_callback_token
 from autotok import Client
 from autotok.accounts import Account as SavedAccount
@@ -119,14 +120,15 @@ def _has_session_or_open_browser(acct: Account, open_names: set[str]) -> bool:
     return account_store.exists(acct.username) and account_store.has_valid_session(acct.username)
 
 
-def _import_group(session: Session, filename: str | None, kind: str, account_ids: list[int]) -> dict | None:
+def _import_group(session: Session, filename: str | None, kind: str, account_ids: list[int],
+                  name: str | None = None) -> dict | None:
     """Put the accounts created by one import into a group named after the uploaded file."""
     from api.models_account_groups import AccountGroup, AccountGroupMember
 
     ids = [i for i in account_ids if i]
     if not ids:
         return None
-    stem = os.path.splitext(os.path.basename(filename or ""))[0]
+    stem = (name or "").strip() or os.path.splitext(os.path.basename(filename or ""))[0]
     name = re.sub(r"[^A-Za-z0-9 ._-]+", "-", stem).strip(" .-_")[:60]
     try:
         if not name:
@@ -157,6 +159,29 @@ def _import_group(session: Session, filename: str | None, kind: str, account_ids
         activity_log.record(source="system", level="error",
                             message=f"import: could not add accounts to a group ({type(exc).__name__})")
         return None
+
+
+def _is_instagram_domain(domain: str) -> bool:
+    d = str(domain or "").lower().lstrip(".")
+    return d == "instagram.com" or d.endswith(".instagram.com")
+
+
+def _detect_platform(cookies: Any) -> str:
+    """instagram when the only login cookie is an instagram.com sessionid, else tiktok."""
+    def has_session(pred) -> bool:
+        return any(isinstance(c, dict) and c.get("name") == "sessionid" and c.get("value") and pred(str(c.get("domain", "")))
+                   for c in (cookies or []))
+    if has_session(_is_instagram_domain) and not has_session(lambda d: "tiktok.com" in d.lower()):
+        return "instagram"
+    return "tiktok"
+
+
+def _skip_reason(owner: str, db_names: set[str]) -> str:
+    """Why an uploaded session was not imported: always a real identity match, never a count."""
+    if owner in db_names:
+        return f"same login session (identical sessionid) as existing profile {owner}"
+    return (f"same login session as the saved session file '{owner}', which has no profile in the list "
+            "(use Scan saved sessions to restore it)")
 
 
 _zip_import_lock = threading.RLock()
@@ -222,7 +247,7 @@ def _cross_process_import_lock():
             yield
 
 
-def _create_profile_for_candidate(session: Session, candidate, used_names: set[str]) -> dict[str, Any]:
+def _create_profile_for_candidate(session: Session, candidate, used_names: set[str], surname: str = "") -> dict[str, Any]:
     result: dict[str, Any] = {
         "source_file": candidate.source_file, "source_index": candidate.source_index,
         "username": None, "status": "failed", "account_id": None, "error": None,
@@ -262,7 +287,10 @@ def _create_profile_for_candidate(session: Session, candidate, used_names: set[s
         login_status=login_verifier.PENDING, login_detail="cookies imported; not yet checked in a browser",
         expected_uid=candidate.expected_uid or "", session_fingerprint=candidate.session_fingerprint,
         import_source=f"{candidate.source_file}#{candidate.source_index + 1}"[:300],
+        platform=getattr(candidate, "platform", "tiktok") or "tiktok",
+        surname=(surname or "").strip()[:80],
     )
+    acct.display_name = profile_names.unique_display_name(session, acct.platform, candidate.account_hint)
     vpn_pool.auto_assign(acct, session)
     try:
         session.add(acct)
@@ -285,6 +313,7 @@ def preview_zip_import(file: UploadFile = File(...), session: Session = Depends(
     finally:
         file.file.close()
     owners = _existing_session_owners(session)
+    db_names = {a.username for a in session.exec(select(Account)).all()}
     new = [c for c in report.candidates if c.session_fingerprint not in owners]
     proposed = zip_cookie_importer.next_numeric_profile_names(_existing_profile_names(session), len(new))
     names = iter(proposed)
@@ -295,6 +324,7 @@ def preview_zip_import(file: UploadFile = File(...), session: Session = Depends(
         item["proposed_name"] = None if owner else next(names)
         if owner:
             item["status"] = "already_imported"
+            item["skip_reason"] = _skip_reason(owner, db_names)
     return {
         "report": public,
         "proposed_names": proposed,
@@ -307,6 +337,9 @@ def preview_zip_import(file: UploadFile = File(...), session: Session = Depends(
 def commit_zip_import(
     file: UploadFile = File(...),
     verify: bool = Query(default=True),
+    group_name: str | None = Query(default=None, max_length=80),
+    surname: str | None = Query(default=None, max_length=80),
+    platform: str = Query(default="auto", pattern="^(auto|tiktok|instagram)$"),
     session: Session = Depends(get_session),
 ):
     """Create one isolated persistent profile per independent session in the ZIP.
@@ -325,17 +358,28 @@ def commit_zip_import(
     with _cross_process_import_lock():
         owners = _existing_session_owners(session)
         used = _existing_profile_names(session)
+        db_names = {a.username for a in session.exec(select(Account)).all()}
         for candidate in report.candidates:
+            if platform != "auto" and candidate.platform != platform:
+                results.append({
+                    "source_file": candidate.source_file, "source_index": candidate.source_index,
+                    "username": None, "status": "failed", "account_id": None,
+                    "error": f"this is a {candidate.platform} login, not {platform}; nothing was created",
+                    "cookie_count": len(candidate.cookies), "verification": "not_run",
+                })
+                continue
+            # Duplicates are matched only by real identity: the hash of this login's sessionid.
             owner = owners.get(candidate.session_fingerprint)
             if owner:
                 results.append({
                     "source_file": candidate.source_file, "source_index": candidate.source_index,
                     "username": owner, "status": "already_imported", "account_id": None, "error": None,
+                    "reason": _skip_reason(owner, db_names),
                     "cookie_count": len(candidate.cookies), "verification": "unchanged",
                 })
                 continue
             try:
-                r = _create_profile_for_candidate(session, candidate, used)
+                r = _create_profile_for_candidate(session, candidate, used, surname or "")
             except Exception:
                 session.rollback()
                 r = {"source_file": candidate.source_file, "source_index": candidate.source_index,
@@ -346,7 +390,7 @@ def commit_zip_import(
             results.append(r)
     created_ids = [r["account_id"] for r in results if r["status"] == "imported"]
     kind = "json" if (file.filename or "").lower().endswith(".json") else "zip"
-    group = _import_group(session, file.filename, kind, created_ids)
+    group = _import_group(session, file.filename, kind, created_ids, name=group_name)
     if verify and created_ids:
         login_verifier.schedule(created_ids)
     elif created_ids:
@@ -439,6 +483,47 @@ def assign_new_usa_vpn(account_id: int, session: Session = Depends(get_session))
     return to_read(acct)
 
 
+@router.post("/{account_id}/browser-profile/open-vps")
+def open_account_browser_profile_on_vps(account_id: int, session: Session = Depends(get_session)):
+    """Open this profile's browser on the VPS AutoTok deployment (AUTOTOK_VPS_API_URL). Never falls back to local."""
+    acct = _get(session, account_id)
+    vps = os.getenv("AUTOTOK_VPS_API_URL", "").strip().rstrip("/")
+    if not vps:
+        raise HTTPException(status_code=400, detail="Open on VPS is not set up: set AUTOTOK_VPS_API_URL to the VPS AutoTok address (e.g. https://app.example.com)")
+    headers = {"X-Requested-With": "autotok"}
+    token = os.getenv("AUTOTOK_VPS_API_TOKEN", "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        with httpx.Client(timeout=110, follow_redirects=False) as client:
+            listed = client.get(f"{vps}/api/accounts", headers=headers)
+            if listed.status_code >= 400:
+                raise HTTPException(status_code=502, detail=f"VPS AutoTok at {vps} answered HTTP {listed.status_code} when listing profiles")
+            match = next((a for a in listed.json() if a.get("username") == acct.username
+                          and (a.get("platform") or "tiktok") == acct.platform), None)
+            if not match:
+                raise HTTPException(status_code=404, detail=f"Profile '{acct.username}' does not exist on the VPS AutoTok ({vps}); import it there first")
+            opened = client.post(f"{vps}/api/accounts/{match['id']}/browser-profile/open", headers=headers)
+    except httpx.HTTPError as exc:
+        activity_log.record(source="browser", level="error", account=acct.username,
+                            message=f"VPS AutoTok unreachable: {type(exc).__name__}")
+        raise HTTPException(status_code=502, detail=f"VPS AutoTok at {vps} is unreachable ({type(exc).__name__}); nothing was opened locally") from None
+    except ValueError:
+        raise HTTPException(status_code=502, detail=f"VPS AutoTok at {vps} did not return a profile list") from None
+    if opened.status_code >= 400:
+        try:
+            detail = opened.json().get("detail") or f"HTTP {opened.status_code}"
+        except Exception:
+            detail = f"HTTP {opened.status_code}"
+        raise HTTPException(status_code=opened.status_code if opened.status_code in (404, 409) else 502, detail=f"VPS: {detail}")
+    data = opened.json()
+    vnc = str(data.get("vnc_url") or "")
+    data["vnc_url"] = vnc if vnc.startswith("http") else f"{vps}{vnc}"
+    data["target"] = "vps"
+    activity_log.record(source="browser", level="info", account=acct.username, message=f"profile browser opened on the VPS ({vps})")
+    return data
+
+
 @router.post("/vpn/backfill")
 def backfill_account_vpns(session: Session = Depends(get_session)):
     """Give every existing account without a Proton config one (each attempt is logged)."""
@@ -472,6 +557,8 @@ def import_json_account(
     payload: Any = Body(...),
     account_name: str | None = Query(default=None),
     source_name: str | None = Query(default=None, max_length=255),
+    group_name: str | None = Query(default=None, max_length=80),
+    surname: str | None = Query(default=None, max_length=80),
     session: Session = Depends(get_session),
 ):
     """Import a named account object or a raw browser cookie array without overwriting."""
@@ -534,6 +621,8 @@ def import_json_account(
             username=username,
             cookie_path=str(path),
             has_valid_session=saved.has_session,
+            platform=_detect_platform(cookies),
+            surname=(surname or "").strip()[:80],
         )
         vpn_pool.auto_assign(acct, session)
         session.add(acct)
@@ -546,7 +635,7 @@ def import_json_account(
             detail="The session file was saved, but database registration failed. The file was preserved."
         ) from None
 
-    _import_group(session, source_name, "json", [acct.id])
+    _import_group(session, source_name, "json", [acct.id], name=group_name)
     return to_read(acct)
 
 
@@ -718,7 +807,8 @@ def sync_account_browser_profile(
         if isinstance(c, dict) and isinstance(c.get("name"), str)
         and isinstance(c.get("value"), str)
         and (str(c.get("domain", "")).lower().lstrip(".") == "tiktok.com"
-             or str(c.get("domain", "")).lower().lstrip(".").endswith(".tiktok.com"))
+             or str(c.get("domain", "")).lower().lstrip(".").endswith(".tiktok.com")
+             or _is_instagram_domain(str(c.get("domain", ""))))
     ]
     if len(cookies) > 500:
         raise HTTPException(status_code=400, detail="browser profile provided too many TikTok cookies")
@@ -833,7 +923,10 @@ def update_account(
 ):
     acct = _get(session, account_id)
     if payload.display_name is not None:
-        acct.display_name = payload.display_name
+        acct.display_name = profile_names.unique_display_name(
+            session, acct.platform, payload.display_name, exclude_id=acct.id) or None
+    if payload.surname is not None:
+        acct.surname = payload.surname.strip()[:80]
     if payload.proxy is not None:
         try:
             account_store.set_proxy(acct.username, payload.proxy or None)

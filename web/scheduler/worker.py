@@ -295,6 +295,8 @@ def run_video_link_task(row: VideoLinkTask) -> tuple[bool, str, Optional[str]]:
             return False, "Assigned account no longer exists", None
         if not account.has_valid_session:
             return False, "Account has no verified TikTok login session; log in and retry", None
+        if (getattr(account, "platform", "tiktok") or "tiktok") != "tiktok":
+            return False, "Video actions only apply to TikTok profiles", None
         if not account.vpn_config_id:
             activity_log.record(
                 source="video_link", level="error", account=account.username, ref=f"video_link:{row.id}",
@@ -394,7 +396,8 @@ def run_video_link_task(row: VideoLinkTask) -> tuple[bool, str, Optional[str]]:
                 failures.append(f"like was not confirmed ({like_result or 'no result'})")
         if "save" in steps:
             ok_save = save_result in ("saved", "already_saved")
-            _vlog("success" if ok_save else "error", f"save step: {save_result or 'no result'}")
+            evidence = str(result.get("save_evidence") or "")
+            _vlog("success" if ok_save else "error", f"save step: {save_result or 'no result'}" + (f" ({evidence})" if evidence else ""))
             if ok_save:
                 parts.append("Saved to Favorites" if save_result == "saved" else "Favorites already saved")
             else:

@@ -137,7 +137,7 @@ def _close(acct: Account) -> None:
 
 
 def _check(acct: Account, fingerprint: str) -> dict:
-    payload = {"expected_session_hash": fingerprint}
+    payload = {"expected_session_hash": fingerprint, "platform": getattr(acct, "platform", "tiktok") or "tiktok"}
     if _uses_vpn(acct):
         return vpn_manager_client.profile_command(acct.id, acct.username, "verify_login", payload, timeout=90.0)
     return novnc_client.profile_command(acct.username, "verify_login", payload, timeout=90.0)
@@ -152,6 +152,9 @@ def _save(account_id: int, status: str, detail: str, identity: str = "") -> None
         row.login_detail = detail[:500]
         if identity:
             row.login_identity = identity
+            if not row.display_name:
+                from api.services.profile_names import unique_display_name
+                row.display_name = unique_display_name(s, getattr(row, "platform", "tiktok") or "tiktok", identity, row.id)
         if status not in (VERIFYING, PENDING):
             row.login_checked_at = now_utc()
             if status in LOGGED_IN:

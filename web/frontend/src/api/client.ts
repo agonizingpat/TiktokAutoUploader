@@ -28,6 +28,8 @@ export interface Account {
   vpn_status?: string;
   vpn_error?: string;
   vpn_checked_at?: string | null;
+  platform?: "tiktok" | "instagram" | string;
+  surname?: string;
   import_source?: string;
   proxy: string | null; // masked, e.g. http://user:****@host:port
   created_at: string;
@@ -87,6 +89,8 @@ export interface ZipImportCandidate {
   status: string;
   warnings?: string[];
   already_imported_as?: string | null;
+  skip_reason?: string | null;
+  platform?: string;
   proposed_name?: string | null;
 }
 
@@ -135,6 +139,7 @@ export interface ZipImportResultItem {
   status: "imported" | "already_imported" | "failed" | string;
   account_id: number | null;
   error: string | null;
+  reason?: string | null;
   cookie_count?: number;
   verification: string;
   file_preserved?: boolean;
@@ -159,7 +164,7 @@ export const Accounts = {
   importJson: (payload: unknown, accountName?: string, sourceName?: string) => api.post<Account>("/accounts/import-json", payload, { params: { ...(accountName ? { account_name: accountName } : {}), ...(sourceName ? { source_name: sourceName } : {}) } }).then(r => r.data),
   vpnStatus: (id: number) => api.get<{ vpn_config_id: string | null; vpn_status: string; vpn_ip: string | null; error?: string | null; detail: string }>(`/accounts/${id}/vpn/status`).then(r => r.data),
   vpnBackfill: () => api.post<{ checked: number; assigned: string[]; failed: string[] }>("/accounts/vpn/backfill").then(r => r.data),
-  update: (id: number, patch: { display_name?: string; proxy?: string }) =>
+  update: (id: number, patch: { display_name?: string; surname?: string; proxy?: string }) =>
     api.patch<Account>(`/accounts/${id}`, patch).then(r => r.data),
   check: (id: number) =>
     api.post<{ valid: boolean }>(`/accounts/${id}/check`).then(r => r.data),
@@ -167,6 +172,7 @@ export const Accounts = {
   createBrowserProfile: (username: string, display_name?: string) =>
     api.post<Account>("/accounts/browser-profile/create", { username, display_name }).then(r => r.data),
   openBrowserProfile: (id: number) => api.post<{ username: string; session_id: string; status: string; vnc_url: string }>(`/accounts/${id}/browser-profile/open`).then(r => r.data),
+  openBrowserProfileVps: (id: number) => api.post<{ username: string; session_id: string; status: string; vnc_url: string }>(`/accounts/${id}/browser-profile/open-vps`).then(r => r.data),
   closeBrowserProfile: (id: number) => api.delete(`/accounts/${id}/browser-profile`).then(r => r.data),
   verifyLogin: (id: number) => api.post<{ queued: boolean; login_status: string }>(`/accounts/${id}/verify-login`).then(r => r.data),
   verifyAll: () => api.post<{ total: number; queued: number; already_running: number; no_session: number; account_ids: number[] }>("/accounts/verify-all").then(r => r.data),
@@ -176,10 +182,11 @@ export const Accounts = {
     fd.append("file", file);
     return api.post<ZipImportPreview>("/accounts/import-zip/preview", fd, { headers: { "Content-Type": "multipart/form-data" } }).then(r => r.data);
   },
-  importZipCommit: (file: File) => {
+  importZipCommit: (file: File, opts: { group_name?: string; surname?: string; platform?: string } = {}) => {
     const fd = new FormData();
     fd.append("file", file);
-    return api.post<ZipImportResult>("/accounts/import-zip/commit", fd, { headers: { "Content-Type": "multipart/form-data" } }).then(r => r.data);
+    const params = Object.fromEntries(Object.entries(opts).filter(([, v]) => v));
+    return api.post<ZipImportResult>("/accounts/import-zip/commit", fd, { params, headers: { "Content-Type": "multipart/form-data" } }).then(r => r.data);
   },
 };
 

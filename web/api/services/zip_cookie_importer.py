@@ -74,6 +74,7 @@ class SessionCandidate:
     non_tiktok_cookie_count: int = 0
     multi_sids_user_count: int = 0
     warnings: list[str] = field(default_factory=list)
+    platform: str = "tiktok"                 # "tiktok" or "instagram" (detected from cookie domains)
 
 
 @dataclass
@@ -113,6 +114,11 @@ class ScanReport:
 def is_tiktok_domain(domain: str) -> bool:
     d = str(domain or "").strip().lstrip(".").lower()
     return bool(_TIKTOK_DOMAIN_RE.search(d))
+
+
+def is_instagram_domain(domain: str) -> bool:
+    d = str(domain or "").strip().lstrip(".").lower()
+    return d == "instagram.com" or d.endswith(".instagram.com")
 
 
 def _unix_seconds(value: Any) -> float | None:
@@ -310,6 +316,12 @@ def analyze_collection(name: str, index: int, raw_cookies: list[Any], owner: dic
         unique[key] = c
     cookies = list(unique.values())
     tiktok = [c for c in cookies if is_tiktok_domain(c["domain"])]
+    platform = "tiktok"
+    if not any(c["name"] == "sessionid" and c["value"] for c in tiktok):
+        # An Instagram login (sessionid on instagram.com) becomes an Instagram profile.
+        insta = [c for c in cookies if is_instagram_domain(c["domain"])]
+        if any(c["name"] == "sessionid" and c["value"] for c in insta):
+            tiktok, platform = insta, "instagram"
     report.tiktok_cookie_records += sum(1 for _ in tiktok)
     report.non_tiktok_cookie_records += len(cookies) - len(tiktok)
     report.sessionid_cookie_records += sum(1 for c in tiktok if c["name"] == "sessionid")
@@ -363,6 +375,8 @@ def analyze_collection(name: str, index: int, raw_cookies: list[Any], owner: dic
         usable = usable[:MAX_IMPORTED_COOKIES_PER_SESSION]
         warnings.append(f"only the first {MAX_IMPORTED_COOKIES_PER_SESSION} TikTok cookies are imported")
     expected_uid = next((uid for uid, s in multi if s == sid), None)
+    if platform == "instagram":
+        expected_uid = next(iter(values("ds_user_id")), None)
     if len(multi_uids) > 1:
         warnings.append(f"multi_sids lists {len(multi_uids)} TikTok user ids, but this collection holds only one "
                         "usable login session; only that one is imported")
@@ -382,6 +396,7 @@ def analyze_collection(name: str, index: int, raw_cookies: list[Any], owner: dic
         non_tiktok_cookie_count=len(cookies) - len(tiktok),
         multi_sids_user_count=len(multi_uids),
         warnings=warnings,
+        platform=platform,
     ))
 
 
@@ -532,6 +547,7 @@ def public_report(report: ScanReport) -> dict[str, Any]:
             "source_file": c.source_file,
             "source_index": c.source_index,
             "account_hint": c.account_hint,
+            "platform": c.platform,
             "has_sessionid": True,
             "tiktok_cookie_count": c.tiktok_cookie_count,
             "auth_cookie_names": c.auth_cookie_names,

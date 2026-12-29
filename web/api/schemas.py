@@ -41,6 +41,8 @@ class AccountRead(BaseModel):
     vpn_status: str = ""
     vpn_error: str = ""
     vpn_checked_at: Optional[datetime] = None
+    platform: str = "tiktok"
+    surname: str = ""
     proxy: Optional[str] = None  # masked: http://user:****@host:port
     login_status: str = ""
     login_detail: str = ""
@@ -67,6 +69,7 @@ class AccountVpnUpdate(BaseModel):
 
 class AccountUpdate(BaseModel):
     display_name: Optional[str] = Field(default=None, max_length=128)
+    surname: Optional[str] = Field(default=None, max_length=80)
     # Full proxy URL to set, "" to clear, omitted to leave unchanged.
     proxy: Optional[str] = None
 

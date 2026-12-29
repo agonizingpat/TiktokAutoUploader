@@ -166,7 +166,8 @@ def _account_cookies(account) -> list[dict]:
             continue
         domain = str(raw.get("domain") or ".tiktok.com")
         normalized_domain = domain.lower().lstrip(".")
-        if normalized_domain != "tiktok.com" and not normalized_domain.endswith(".tiktok.com"):
+        instagram = normalized_domain == "instagram.com" or normalized_domain.endswith(".instagram.com")
+        if not instagram and normalized_domain != "tiktok.com" and not normalized_domain.endswith(".tiktok.com"):
             continue
         if isinstance(raw.get("hostOnly"), bool):
             # Cookies written by the ZIP importer carry explicit host-only
@@ -175,7 +176,7 @@ def _account_cookies(account) -> list[dict]:
         else:
             # Legacy account files: host-only exports (tiktok.com / www.tiktok.com)
             # must still cover the www host TikTok uses, so normalize to the parent.
-            exact_domain = ".tiktok.com"
+            exact_domain = ".instagram.com" if instagram else ".tiktok.com"
         cookie = {
             "name": str(raw["name"]),
             "value": str(raw["value"]),
@@ -201,14 +202,30 @@ def _account_cookies(account) -> list[dict]:
     return result
 
 
+def _site_domain(domain: str) -> str:
+    d = str(domain or "").lower().lstrip(".")
+    if d == "tiktok.com" or d.endswith(".tiktok.com"):
+        return "tiktok"
+    if d == "instagram.com" or d.endswith(".instagram.com"):
+        return "instagram"
+    return ""
+
+
 def _tiktok_cookies(cookies: list[dict]) -> list[dict]:
+    """Cookies of the profile's own site (TikTok, or Instagram for Instagram profiles)."""
     return [
         cookie for cookie in cookies
         if isinstance(cookie, dict)
-        and (str(cookie.get("domain", "")).lower().lstrip(".") == "tiktok.com"
-             or str(cookie.get("domain", "")).lower().lstrip(".").endswith(".tiktok.com"))
+        and _site_domain(str(cookie.get("domain", "")))
         and cookie.get("name") and cookie.get("value") is not None
     ]
+
+
+def _home_url(cookies: list[dict]) -> str:
+    """Instagram profiles (only an instagram.com sessionid) open instagram.com; all others TikTok."""
+    sites = {_site_domain(str(c.get("domain", ""))) for c in cookies
+             if isinstance(c, dict) and c.get("name") == "sessionid" and c.get("value")}
+    return "https://www.instagram.com/" if sites == {"instagram"} else "https://www.tiktok.com/"
 
 
 def _cookie_fingerprint(cookies: list[dict]) -> str:
@@ -341,6 +358,7 @@ def _apply_profile_command(state: _ProfileState, context, page, action: str, pay
         want_like = "like" in _video_steps
         want_copy = "copy" in _video_steps
         save_result = "skipped"
+        save_evidence = ""
         like_result = "skipped"
 
         video_url = str((payload or {}).get("video_url") or "").strip()
@@ -428,11 +446,17 @@ def _apply_profile_command(state: _ProfileState, context, page, action: str, pay
             try:
                 data = locator.evaluate("""el => {
                     const p = el.closest('button,[role=button]') || el;
+                    const svg = el.querySelector('svg') || p.querySelector('svg') || (el.tagName === 'svg' ? el : null);
+                    const paint = svg ? [svg, ...svg.querySelectorAll('path,use,g')].map(n => {
+                        const s = getComputedStyle(n);
+                        return [n.getAttribute('fill'), s.fill, s.color].join(' ');
+                    }).join(' ').toLowerCase() : '';
                     return {
                       pressed: p.getAttribute('aria-pressed') ?? el.getAttribute('aria-pressed'),
                       label: [p.getAttribute('aria-label'), p.getAttribute('title'),
                               el.getAttribute('aria-label'), el.getAttribute('title'),
-                              p.innerText, el.innerText].filter(Boolean).join(' ').toLowerCase()
+                              p.innerText, el.innerText].filter(Boolean).join(' ').toLowerCase(),
+                      paint
                     };
                 }""")
                 if data.get("pressed") == "true":
@@ -444,9 +468,27 @@ def _apply_profile_command(state: _ProfileState, context, page, action: str, pay
                     return "saved"
                 if any(term in label for term in ("add to favorites", "add to favorite", "save to favorites")):
                     return "not_saved"
+                # TikTok's current rail has neither aria-pressed nor a state label:
+                # a saved video's Favorites icon is painted yellow (#FACE15).
+                paint = data.get("paint", "")
+                if paint:
+                    return "saved" if ("#face15" in paint or "rgb(250, 206, 21)" in paint) else "not_saved"
             except Exception:
                 pass
             return "unknown"
+
+        def favorite_count() -> int | None:
+            """Exact Favorites count next to the icon; None when abbreviated (1.2K) or absent."""
+            for sel in ('[data-e2e="favorite-count"]', '[data-e2e="undefined-count"]', '[data-e2e="collect-count"]'):
+                try:
+                    loc = page.locator(sel)
+                    for index in range(loc.count()):
+                        if loc.nth(index).is_visible():
+                            text = (loc.nth(index).inner_text(timeout=500) or "").strip().replace(",", "")
+                            return int(text) if text.isdigit() else None
+                except Exception:
+                    continue
+            return None
 
         def visible_alert_texts() -> set[str]:
             found: set[str] = set()
@@ -469,6 +511,7 @@ def _apply_profile_command(state: _ProfileState, context, page, action: str, pay
                 raise RuntimeError("TikTok did not expose a readable Favorites state; no click was made to avoid unsaving the video")
             if state_before == "not_saved":
                 alerts_before_save = visible_alert_texts()
+                count_before = favorite_count()
                 target = bookmark.locator("xpath=ancestor-or-self::*[self::button or @role='button'][1]")
                 if target.count() == 0:
                     target = bookmark
@@ -490,10 +533,20 @@ def _apply_profile_command(state: _ProfileState, context, page, action: str, pay
                     any(term in text for term in ("added to favorites", "added to favorite", "saved to favorites"))
                     for text in fresh_save_alerts
                 )
-                if state_after != "saved" and not save_confirmed_by_toast:
-                    raise RuntimeError("TikTok did not confirm the Favorites save; task marked failed and will not assume success")
+                count_after = favorite_count()
+                count_up = count_before is not None and count_after == count_before + 1
+                if state_after != "saved" and not save_confirmed_by_toast and not count_up:
+                    raise RuntimeError(
+                        "TikTok did not confirm the Favorites save (icon state "
+                        f"{state_after}, count {count_before}->{count_after}); task marked failed and will not assume success")
+                save_evidence = ", ".join(x for x in (
+                    "icon shows saved" if state_after == "saved" else "",
+                    "TikTok confirmation toast" if save_confirmed_by_toast else "",
+                    f"Favorites count {count_before}->{count_after}" if count_up else "",
+                ) if x)
                 save_result = "saved"
             else:
+                save_evidence = "icon already showed saved"
                 save_result = "already_saved"
 
         like = None
@@ -579,7 +632,7 @@ def _apply_profile_command(state: _ProfileState, context, page, action: str, pay
         if not want_copy:
             fyp["page_url"] = page.url
             fyp["last_error"] = None
-            return {"ok": True, "save_result": save_result, "like_result": like_result,
+            return {"ok": True, "save_result": save_result, "save_evidence": save_evidence, "like_result": like_result,
                     "video_url": page.url, "copied_url": None, "verified_video_id": resolved_id}
 
         # Open TikTok's own Share menu and click its visible Copy link action.
@@ -677,7 +730,7 @@ def _apply_profile_command(state: _ProfileState, context, page, action: str, pay
 
         fyp["page_url"] = page.url
         fyp["last_error"] = None
-        return {"ok": True, "save_result": save_result, "like_result": like_result,
+        return {"ok": True, "save_result": save_result, "save_evidence": save_evidence, "like_result": like_result,
                 "video_url": page.url, "copied_url": copied_url, "verified_video_id": resolved_id}
 
     if action == "probe_video_actions":
@@ -749,12 +802,48 @@ _ACCOUNT_INFO_JS = """async () => {
 }"""
 
 
+def _verify_instagram_login(context, page, payload: dict) -> dict:
+    """Instagram version of verify_login: same result shape, instagram.com only, no secrets returned."""
+    expected_hash = str(payload.get("expected_session_hash") or "")
+    jar = context.cookies(["https://www.instagram.com/"])
+    session_cookie = next((c for c in jar if c.get("name") == "sessionid" and c.get("value")), None)
+    uid = next((str(c.get("value")) for c in jar if c.get("name") == "ds_user_id" and c.get("value")), "")
+    result: dict = {"cookie_present": session_cookie is not None, "tiktok_cookie_count": len(jar),
+                    "session_matches_import": None, "platform": "instagram"}
+    if session_cookie is None:
+        return result
+    actual = hashlib.sha256(str(session_cookie["value"]).encode("utf-8")).hexdigest()
+    result["live_session_hash"] = actual
+    if expected_hash:
+        result["session_matches_import"] = hmac.compare_digest(actual, expected_hash)
+    try:
+        page.goto("https://www.instagram.com/", wait_until="domcontentloaded", timeout=45_000)
+        page.wait_for_timeout(3000)
+    except Exception as exc:
+        result["navigation_error"] = str(exc)[:200]
+        return result
+    result["page_url"] = page.url
+    try:
+        result["challenge_detected"] = "/challenge" in page.url or "/checkpoint" in page.url
+        result["login_button_visible"] = "/accounts/login" in page.url or page.locator("input[name='username']").first.is_visible()
+    except Exception:
+        result["challenge_detected"] = False
+        result["login_button_visible"] = None
+    if result.get("login_button_visible"):
+        result["account_info"] = {"message": "error", "error_code": "logged_out"}
+    else:
+        result["account_info"] = {"http_status": 200, "user_id": uid or None, "username": None}
+    return result
+
+
 def _verify_login(context, page, payload: dict) -> dict:
     """Check this profile's own browser context for a real TikTok login.
 
     Never returns cookie values: only whether the session cookie is present,
     whether its hash matches the imported session, and what TikTok reports.
     """
+    if str(payload.get("platform") or "tiktok") == "instagram":
+        return _verify_instagram_login(context, page, payload)
     expected_hash = str(payload.get("expected_session_hash") or "")
     jar = context.cookies(["https://www.tiktok.com/"])
     session_cookie = next((c for c in jar if c.get("name") == SESSION_COOKIE and c.get("value")), None)
@@ -875,7 +964,7 @@ def _profile_worker(
             page = pages[0] if pages else context.new_page()
             if not page.url or page.url == "about:blank":
                 try:
-                    page.goto("https://www.tiktok.com/", wait_until="domcontentloaded", timeout=60_000)
+                    page.goto(_home_url(context.cookies()), wait_until="domcontentloaded", timeout=60_000)
                 except Exception as exc:
                     # Keep the real browser open even if TikTok or the proxy is
                     # temporarily unreachable; the user can inspect/fix it.
