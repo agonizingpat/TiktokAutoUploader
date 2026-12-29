@@ -117,7 +117,9 @@ def overview(db: Session = Depends(get_session)):
     return {
         "configs": [_config_read(c) for c in configs],
         "sessions": [_session_read(s, accounts.get(s.account_id)) for s in sessions],
-        "accounts": [{"id": a.id, "username": a.username, "display_name": a.display_name, "has_valid_session": a.has_valid_session} for a in accounts.values()],
+        "accounts": [{"id": a.id, "username": a.username, "display_name": a.display_name, "has_valid_session": a.has_valid_session,
+                      "platform": getattr(a, "platform", "tiktok") or "tiktok", "surname": getattr(a, "surname", "") or ""}
+                     for a in accounts.values()],
         "summary": counts,
         "execution": {"backend": "api", "browser_owner": "novnc", "worker": "background"},
     }
@@ -175,17 +177,22 @@ def create_sessions_bulk(body: dict, db: Session = Depends(get_session)):
     config = _get_config(db, config_id)
     target = _resolve_target(config, target_url)
     created, existing, failed = [], [], []
-    for account_id in account_ids[:50]:
+    if len(account_ids) > 50:
+        raise HTTPException(422, "at most 50 accounts per bulk start")
+    for account_id in account_ids:
         account = db.get(Account, int(account_id))
         if not account:
             failed.append({"account_id": account_id, "reason": "account not found"}); continue
+        name = account.display_name or account.username
+        if (getattr(account, "platform", "tiktok") or "tiktok") == "instagram":
+            failed.append({"account_id": account.id, "username": name, "reason": "Instagram profile; FYP is TikTok only"}); continue
         key = f"{idempotency_key}:{account_id}" if idempotency_key else None
         if key:
             old = db.exec(select(FYPSession).where(FYPSession.idempotency_key == key)).first()
             if old:
                 existing.append(_session_read(old, account)); continue
         if _active_session(db, account.id):
-            failed.append({"account_id": account.id, "reason": "active session exists"}); continue
+            failed.append({"account_id": account.id, "username": name, "reason": "already scrolling (active session exists)"}); continue
         session = FYPSession(id=__import__("secrets").token_hex(16), account_id=account.id, config_id=config.id if config else None, status="queued", target_url=target, idempotency_key=key, last_activity_at=now_utc())
         db.add(session); db.commit(); db.refresh(session)
         created.append(_session_read(session, account))

@@ -302,6 +302,8 @@ export const Fyp = {
   createConfig: (payload: Partial<FYPConfig> & { name: string }) =>
     api.post<FYPConfig>("/fyp/config", payload).then(r => r.data),
   sessions: () => api.get<{ sessions: FYPSession[] }>("/fyp/sessions").then(r => r.data.sessions),
+  createSessionsBulk: (payload: { account_ids: number[]; config_id?: number; target_url?: string; idempotency_key?: string }) =>
+    api.post<{ created: { account_id: number; username?: string }[]; existing: { account_id: number; username?: string }[]; failed: { account_id: number; username?: string; reason: string }[] }>("/fyp/sessions/bulk", payload).then(r => r.data),
   createSession: (payload: { account_id: number; config_id?: number; target_url?: string; idempotency_key?: string }) =>
     api.post<{ session: FYPSession; execution_started: boolean }>("/fyp/sessions", payload).then(r => r.data),
   action: (sessionId: string, action: "pause" | "resume" | "stop") =>

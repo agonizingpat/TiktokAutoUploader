@@ -413,6 +413,34 @@ def _apply_profile_command(state: _ProfileState, context, page, action: str, pay
                     continue
             return None
 
+        def save_observed(stage: str) -> str:
+            """What the page actually showed around the action rail, attached to save failures."""
+            import os
+            try:
+                info = page.evaluate("""() => {
+                    const rail = [...document.querySelectorAll('[data-e2e$="-icon"], [data-e2e$="-count"], button[aria-label], [role="button"][aria-label]')]
+                      .filter(el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; })
+                      .slice(0, 25)
+                      .map(el => [el.tagName.toLowerCase(), el.getAttribute('data-e2e') || '', (el.getAttribute('aria-label') || '').slice(0, 40),
+                                  el.getAttribute('aria-pressed') || '', (el.innerText || '').trim().slice(0, 12)].join('|'));
+                    return {url: location.href, title: document.title.slice(0, 80), rail};
+                }""") or {}
+            except Exception as exc:
+                info = {"error": type(exc).__name__}
+            shot = ""
+            try:
+                diag = Path(os.getenv("AUTOTOK_HOME", "/tmp")) / "diagnostics"
+                diag.mkdir(parents=True, exist_ok=True)
+                target_png = diag / f"save-{video_id(page.url) or 'unknown'}-{stage}.png"
+                page.screenshot(path=str(target_png), full_page=False)
+                shot = str(target_png)
+            except Exception:
+                pass
+            log.warning("save %s: url=%s title=%s controls=%s screenshot=%s",
+                        stage, info.get("url"), info.get("title"), info.get("rail"), shot or "none")
+            return (f" | observed at {stage}: url={info.get('url')} title={info.get('title')!r} "
+                    f"controls=[{'; '.join(info.get('rail') or []) or 'none visible'}] screenshot={shot or 'not captured'}")[:900]
+
         bookmark = None
         if want_save:
             def bookmark_candidates():
@@ -422,6 +450,9 @@ def _apply_profile_command(state: _ProfileState, context, page, action: str, pay
                     page.locator('[data-e2e="favorites-icon"]'),
                     page.locator('[data-e2e="collect-icon"]'),
                     page.locator('[data-e2e="browse-save-icon"]'),
+                    # Video detail pages label the Favorites button "undefined" (pairs with undefined-count).
+                    page.locator('[data-e2e="undefined-icon"]'),
+                    page.locator('button[aria-label*="avorite" i]'),
                     page.get_by_role("button", name=re.compile(r"(add to favorites|remove from favorites|favorite)", re.I)),
                 )
 
@@ -440,7 +471,8 @@ def _apply_profile_command(state: _ProfileState, context, page, action: str, pay
                     pass
                 page.wait_for_timeout(800)
             if bookmark is None:
-                raise RuntimeError("TikTok Favorites control was not found; confirm the account is logged in and the video is available")
+                raise RuntimeError("TikTok Favorites control was not found; confirm the account is logged in and the video is available"
+                                   + save_observed("find-button"))
 
         def bookmark_state(locator) -> str:
             try:
@@ -506,9 +538,11 @@ def _apply_profile_command(state: _ProfileState, context, page, action: str, pay
 
         if want_save:
             state_before = bookmark_state(bookmark)
+            log.info("save: Favorites control found, state before click=%s", state_before)
             if state_before == "unknown":
                 # Guessing here can toggle an already-saved video OFF. Fail closed.
-                raise RuntimeError("TikTok did not expose a readable Favorites state; no click was made to avoid unsaving the video")
+                raise RuntimeError("TikTok did not expose a readable Favorites state; no click was made to avoid unsaving the video"
+                                   + save_observed("read-state"))
             if state_before == "not_saved":
                 alerts_before_save = visible_alert_texts()
                 count_before = favorite_count()
@@ -538,15 +572,18 @@ def _apply_profile_command(state: _ProfileState, context, page, action: str, pay
                 if state_after != "saved" and not save_confirmed_by_toast and not count_up:
                     raise RuntimeError(
                         "TikTok did not confirm the Favorites save (icon state "
-                        f"{state_after}, count {count_before}->{count_after}); task marked failed and will not assume success")
+                        f"{state_after}, count {count_before}->{count_after}, toast {'seen' if fresh_save_alerts else 'none'}); "
+                        "task marked failed and will not assume success" + save_observed("verify"))
                 save_evidence = ", ".join(x for x in (
                     "icon shows saved" if state_after == "saved" else "",
                     "TikTok confirmation toast" if save_confirmed_by_toast else "",
                     f"Favorites count {count_before}->{count_after}" if count_up else "",
                 ) if x)
                 save_result = "saved"
+                log.info("save: confirmed by %s", save_evidence)
             else:
                 save_evidence = "icon already showed saved"
+                log.info("save: icon already showed saved; no click made")
                 save_result = "already_saved"
 
         like = None

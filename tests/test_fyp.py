@@ -63,6 +63,25 @@ def test_profile_wait_fails_fast_on_a_real_worker_error(monkeypatch):
     assert "handshake timeout" in str(exc.value)
 
 
+def test_bulk_start_skips_instagram_and_running_accounts(client, engine, monkeypatch):
+    from sqlmodel import Session
+    monkeypatch.setattr(fyp_worker, "reconcile_once", lambda: 0)
+    with Session(api_db.engine) as db:
+        a = _account(db, "bulk-a"); b = _account(db, "bulk-b")
+        ig = Account(username="bulk-ig", has_valid_session=True, platform="instagram")
+        db.add(ig); db.commit(); db.refresh(ig)
+        db.add(FYPSession(id="c" * 32, account_id=b.id, status="scrolling")); db.commit()
+        ids = [a.id, b.id, ig.id]
+    r = client.post("/api/fyp/sessions/bulk", json={"account_ids": ids})
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert [s["account_id"] for s in body["created"]] == [ids[0]]
+    reasons = {f["account_id"]: f["reason"] for f in body["failed"]}
+    assert "already scrolling" in reasons[ids[1]] and "Instagram" in reasons[ids[2]]
+    accounts = {x["id"]: x for x in client.get("/api/fyp/overview").json()["accounts"]}
+    assert accounts[ids[2]]["platform"] == "instagram"
+
+
 def test_state_machine_rejects_invalid_transition():
     s = FYPSession(id="a" * 32, account_id=1, status="queued")
     transition(s, "validating")
